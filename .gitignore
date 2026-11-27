@@ -1,0 +1,16 @@
+# Gradle & Android Studio
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Reverse-engineering samples & extracted artifacts (not for repo)
+samples/
+extracted/
+*.apk
+*.pcap
+*.dex
+*.so

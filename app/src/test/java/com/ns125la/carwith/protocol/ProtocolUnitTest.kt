@@ -1,0 +1,76 @@
+package com.ns125la.carwith.protocol
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
+
+class ProtocolUnitTest {
+
+    @Test
+    fun cmdBaseHead_matchesCaptured10930Request() {
+        val json = """{"phoneType":"Android","packageName":"com.sundirohonda.app"}"""
+        val pkt = CmdBaseHead(
+            cmdType = CmdBaseHead.CMD_MDNS_HANDSHAKE_REQ,
+            payload = json.toByteArray(StandardCharsets.UTF_8)
+        )
+        val raw = pkt.toByteArray()
+
+        // Verified against capture.pcap pkt#225:
+        // 10 00 00 70  4C 00 00 00  5C 00 00 70  00 00 00 00
+        assertEquals(76, raw.size)
+        val expectedHeader = byteArrayOf(
+            0x10, 0x00, 0x00, 0x70,
+            0x4C, 0x00, 0x00, 0x00,
+            0x5C, 0x00, 0x00, 0x70,
+            0x00, 0x00, 0x00, 0x00
+        )
+        assertArrayEquals(expectedHeader, raw.copyOfRange(0, 16))
+
+        val parsed = CmdBaseHead.readFrom(ByteArrayInputStream(raw))
+        assertEquals(CmdBaseHead.CMD_MDNS_HANDSHAKE_REQ, parsed.cmdType)
+        assertEquals(json, String(parsed.payload, StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun rlyConfigCapture_encodesExpectedLittleEndianBytes() {
+        val rly = RvProtocol.RlyConfigCapture(
+            encoder = RvProtocol.ENCODER_MEDIACODEC,
+            captureWidth = 800,
+            captureHeight = 480,
+            supportExtendProtocol = 0
+        ).toByteArray()
+        assertEquals(8, rly.size)
+        assertArrayEquals(
+            byteArrayOf(
+                0x03, 0x00, 0x00, 0x00, // encoder = 3
+                0x20, 0x03,             // width = 800
+                0xE0.toByte(), 0x01     // height = 480
+            ),
+            rly
+        )
+    }
+
+    @Test
+    fun packH264Frame_prependsLengthPlus8AndAppendsTimestamp() {
+        val fakeNal = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65)
+        val packed = RvProtocol.packH264Frame(fakeNal, 0x0102030405060708L)
+        assertEquals(4 + fakeNal.size + 8, packed.size)
+        // length = 5 + 8 = 13 (0x0D)
+        assertArrayEquals(byteArrayOf(0x0D, 0x00, 0x00, 0x00), packed.copyOfRange(0, 4))
+    }
+
+    @Test
+    fun rsaHuidHelper_encryptsAndDecryptsWithPublicKey() {
+        val huid = "DC0D30363C41"
+        val enc = RsaHuidHelper.encryptHuid(huid)
+        val pubBytes = java.util.Base64.getDecoder().decode(RsaHuidHelper.publicKeyBase64)
+        val pubKey = java.security.KeyFactory.getInstance("RSA")
+            .generatePublic(java.security.spec.X509EncodedKeySpec(pubBytes))
+        val cipher = javax.crypto.Cipher.getInstance("RSA/ECB/PKCS1Padding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, pubKey)
+        val dec = String(cipher.doFinal(java.util.Base64.getDecoder().decode(enc)), StandardCharsets.UTF_8)
+        assertEquals(huid, dec)
+    }
+}

@@ -13,9 +13,12 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.ns125la.carwith.R
+import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.display.VirtualDisplayManager
+import com.ns125la.carwith.encoder.BannerBitmapRenderer
 import com.ns125la.carwith.encoder.GlSurfaceScaler
 import com.ns125la.carwith.encoder.H264SurfaceEncoder
+import com.ns125la.carwith.network.DashboardBleManager
 import com.ns125la.carwith.network.P2pConnectionManager
 import com.ns125la.carwith.protocol.CarbitServer
 import com.ns125la.carwith.ui.MainActivity
@@ -48,7 +51,9 @@ class CastingForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var p2pManager: P2pConnectionManager
+    private lateinit var bleManager: DashboardBleManager
     private lateinit var displayManager: VirtualDisplayManager
+    private lateinit var appPrefs: AppPrefs
     private var surfaceScaler: GlSurfaceScaler? = null
     private var previewSurface: Surface? = null
     private var encoder: H264SurfaceEncoder? = null
@@ -63,7 +68,11 @@ class CastingForegroundService : Service() {
     private val logListeners = mutableSetOf<(String) -> Unit>()
     var stateListener: ((CastState) -> Unit)? = null
     var errorListener: ((String) -> Unit)? = null
+    var bindConflictListener: ((port: Int, message: String) -> Unit)? = null
     var displaySizeListener: ((width: Int, height: Int, isPortrait: Boolean) -> Unit)? = null
+
+    @Volatile
+    private var preConnecting = false
 
     var castState: CastState = CastState.IDLE
         private set
@@ -95,10 +104,32 @@ class CastingForegroundService : Service() {
                 recent.forEach { logBuffer.addLast(it) }
             }
         }
+        appPrefs = AppPrefs(this)
         p2pManager = P2pConnectionManager(this, ::emitLog)
+        bleManager = DashboardBleManager(this, ::emitLog)
         displayManager = VirtualDisplayManager(this)
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("待命中 · 准备连接 NS125LA"))
+        DashboardNotificationListener.NotificationBridge.register { payload ->
+            val isCall = payload.appName.contains("来电") || payload.appName.contains("通话")
+            val hhmm = payload.dateTime.takeLast(8).take(5)
+            showBannerOnStream(
+                appName = payload.appName,
+                title = payload.title,
+                content = payload.content,
+                timeText = hhmm,
+                isCall = isCall,
+                iconPngBytes = payload.iconPngBytes,
+                durationMs = if (isCall) 8_000L else 5_500L
+            )
+            server?.sendPhoneNotification(
+                appName = payload.appName,
+                title = payload.title,
+                content = payload.content,
+                dateTime = payload.dateTime,
+                iconPngBytes = payload.iconPngBytes
+            )
+        }
         emitLog("--- 服务启动 (日志目录: ${getLogDirectoryPath()}) ---")
     }
 
@@ -133,6 +164,76 @@ class CastingForegroundService : Service() {
         return persistentLogger?.logDirectoryPath ?: ""
     }
 
+    fun probeDashboardCapabilities(): Boolean {
+        val ok = server?.probeDashboardCapabilities() ?: false
+        if (!ok) {
+            emitLog("探测仪表能力失败：当前未与车机建立 10922 连接")
+        }
+        return ok
+    }
+
+    fun sendTestNotification(): Boolean {
+        val now = Date()
+        val dateTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(now)
+        val hhmm = SimpleDateFormat("HH:mm", Locale.US).format(now)
+        val iconPng = runCatching {
+            val drawable = runCatching { packageManager.getApplicationIcon("com.tencent.mm") }
+                .getOrElse { applicationInfo.loadIcon(packageManager) }
+            val bmp = android.graphics.Bitmap.createBitmap(48, 48, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bmp)
+            drawable.setBounds(0, 0, 48, 48)
+            drawable.draw(canvas)
+            val baos = java.io.ByteArrayOutputStream()
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, baos)
+            baos.toByteArray()
+        }.getOrNull()
+
+        val shownOnStream = showBannerOnStream(
+            appName = "微信",
+            title = "测试联系人",
+            content = "这是一条叠加在仪表投屏画面顶部的测试消息",
+            timeText = hhmm,
+            isCall = false,
+            iconPngBytes = iconPng,
+            durationMs = 5_500L
+        )
+        val sentPxc = server?.sendPhoneNotification(
+            appName = "微信",
+            title = "测试联系人",
+            content = "这是一条叠加在仪表投屏画面顶部的测试消息",
+            dateTime = dateTime,
+            iconPngBytes = iconPng,
+            force = true
+        ) ?: false
+        emitLog("触发测试横幅: 投屏叠加=$shownOnStream, PXC=$sentPxc")
+        return shownOnStream || sentPxc
+    }
+
+    private fun showBannerOnStream(
+        appName: String,
+        title: String,
+        content: String,
+        timeText: String,
+        isCall: Boolean,
+        iconPngBytes: ByteArray?,
+        durationMs: Long
+    ): Boolean {
+        val scaler = surfaceScaler ?: return false
+        return runCatching {
+            val bmp = BannerBitmapRenderer.render(
+                appName = appName,
+                title = title,
+                content = content,
+                timeText = timeText,
+                isCall = isCall,
+                iconPngBytes = iconPngBytes
+            )
+            scaler.showNotificationBanner(bmp, durationMs)
+            emitLog("已在投屏画面叠加悬浮横幅 [$appName] $title: ${content.take(36)}")
+            true
+        }.getOrDefault(false)
+    }
+
     fun appendExternalLog(msg: String) {
         emitLog(msg)
     }
@@ -142,11 +243,101 @@ class CastingForegroundService : Service() {
         surfaceScaler?.setPreviewSurface(surface)
     }
 
+    fun startBleAutoPreConnect() {
+        if (!appPrefs.autoPreConnect) {
+            bleManager.stopScanning()
+            return
+        }
+        if (castState == CastState.READY || castState == CastState.STREAMING) {
+            return
+        }
+        bleManager.startScanning(targetSsidHint = appPrefs.ssid) { detected ->
+            serviceScope.launch {
+                if (!appPrefs.autoPreConnect) return@launch
+                if (castState == CastState.IDLE || castState == CastState.ERROR) {
+                    emitLog("BLE 感应到仪表 [${detected.name}]，触发后台静默预连...")
+                    preConnectDashboard(
+                        dashboardIp = appPrefs.dashboardIp,
+                        ssid = appPrefs.ssid
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopBleAutoPreConnect() {
+        bleManager.stopScanning()
+    }
+
+    /**
+     * Silently pre-connects Wi-Fi Direct P2P + 10930/10922 handshake without switching
+     * the user's current portrait route-planning orientation or showing a system Wi-Fi dialog.
+     */
+    fun preConnectDashboard(
+        dashboardIp: String = appPrefs.dashboardIp,
+        ssid: String = appPrefs.ssid
+    ) {
+        if (preConnecting || castState == CastState.CONNECTING ||
+            castState == CastState.READY || castState == CastState.STREAMING
+        ) {
+            return
+        }
+        preConnecting = true
+
+        val existingAddr = p2pManager.findLocalP2pAddress()
+        if (existingAddr != null) {
+            preConnecting = false
+            emitLog("预连：检测到已有 p2p 网卡 IP (${existingAddr.hostAddress})，直接建立协议通道")
+            val p2pNet = p2pManager.findWifiOrP2pNetwork()
+            startServerAndEncoder(existingAddr, dashboardIp, p2pNet, isPreConnect = true)
+            return
+        }
+
+        if (!appPrefs.preferWifiP2p || !p2pManager.hasP2pPermission()) {
+            preConnecting = false
+            emitLog("预连：未启用原生 P2P 或缺少附近 Wi-Fi 权限，等待手动点击投屏")
+            return
+        }
+
+        p2pManager.connectViaWifiP2p(
+            ssidHint = ssid,
+            timeoutMs = 10_000L,
+            onConnected = { network, localAddr, gwIp ->
+                preConnecting = false
+                val targetIp = dashboardIp.ifBlank { gwIp }
+                serviceScope.launch {
+                    if (castState == CastState.IDLE || castState == CastState.ERROR) {
+                        bleManager.stopScanning()
+                        startServerAndEncoder(localAddr, targetIp, network, isPreConnect = true)
+                    }
+                }
+            },
+            onFailed = { reason ->
+                preConnecting = false
+                emitLog("后台静默预连未完成（不影响手动投屏）: $reason")
+            }
+        )
+    }
+
     fun startCasting(
         dashboardIp: String = "192.168.13.1",
         ssid: String = "",
         passphrase: String = ""
     ) {
+        bleManager.stopScanning()
+        preConnecting = false
+
+        // Fast path: already pre-connected in READY state -> switch to landscape & push IDR immediately!
+        if (castState == CastState.READY && server != null) {
+            emitLog("命中预连通道！立刻切换横屏并推送视频流")
+            acquireWakeLock()
+            if (isPortraitMode) {
+                setOrientation(false)
+            }
+            requestImmediateKeyFrame()
+            return
+        }
+
         if (isPortraitMode) {
             setOrientation(false)
         }
@@ -156,27 +347,60 @@ class CastingForegroundService : Service() {
         val existingAddr = p2pManager.findLocalP2pAddress()
         if (existingAddr != null) {
             val p2pNet = p2pManager.findWifiOrP2pNetwork()
-            startServerAndEncoder(existingAddr, dashboardIp, p2pNet)
+            startServerAndEncoder(existingAddr, dashboardIp, p2pNet, isPreConnect = false)
             return
         }
 
-        if (ssid.isNotBlank() && passphrase.isNotBlank()) {
-            p2pManager.connectToDirectAp(
-                ssid = ssid,
-                passphrase = passphrase,
+        val fallbackToDirectAp: () -> Unit = {
+            if (ssid.isNotBlank() && passphrase.isNotBlank()) {
+                p2pManager.connectToDirectAp(
+                    ssid = ssid,
+                    passphrase = passphrase,
+                    onConnected = { network, localAddr, gwIp ->
+                        val targetIp = dashboardIp.ifBlank { gwIp }
+                        serviceScope.launch {
+                            if (castState == CastState.CONNECTING || castState == CastState.READY) {
+                                startServerAndEncoder(localAddr, targetIp, network, isPreConnect = false)
+                            }
+                        }
+                    },
+                    onFailed = { err ->
+                        emitLog(err)
+                        serviceScope.launch {
+                            if (castState != CastState.IDLE) {
+                                failCastingWithNotice("未连接到车机热点，可手动重试")
+                            }
+                        }
+                    }
+                )
+            } else {
+                emitLog("未检测到 p2p 网卡 IP 且未填写热点 SSID，回退监听 0.0.0.0")
+                startServerAndEncoder(
+                    InetAddress.getByName("0.0.0.0"),
+                    dashboardIp,
+                    p2pManager.findWifiOrP2pNetwork(),
+                    isPreConnect = false
+                )
+            }
+        }
+
+        if (appPrefs.preferWifiP2p && p2pManager.hasP2pPermission()) {
+            p2pManager.connectViaWifiP2p(
+                ssidHint = ssid,
+                timeoutMs = 6_000L,
                 onConnected = { network, localAddr, gwIp ->
                     val targetIp = dashboardIp.ifBlank { gwIp }
                     serviceScope.launch {
                         if (castState == CastState.CONNECTING || castState == CastState.READY) {
-                            startServerAndEncoder(localAddr, targetIp, network)
+                            startServerAndEncoder(localAddr, targetIp, network, isPreConnect = false)
                         }
                     }
                 },
-                onFailed = { err ->
-                    emitLog(err)
+                onFailed = { p2pErr ->
+                    emitLog("原生 P2P 未连通 ($p2pErr)，自动切换至车机热点直连...")
                     serviceScope.launch {
-                        if (castState != CastState.IDLE) {
-                            failCastingWithNotice("未连接到车机热点，可手动重试")
+                        if (castState == CastState.CONNECTING) {
+                            fallbackToDirectAp()
                         }
                     }
                 }
@@ -184,12 +408,7 @@ class CastingForegroundService : Service() {
             return
         }
 
-        emitLog("未检测到 p2p 网卡 IP 且未填写热点 SSID，回退监听 0.0.0.0")
-        startServerAndEncoder(
-            InetAddress.getByName("0.0.0.0"),
-            dashboardIp,
-            p2pManager.findWifiOrP2pNetwork()
-        )
+        fallbackToDirectAp()
     }
 
     private fun failCastingWithNotice(message: String) {
@@ -204,7 +423,8 @@ class CastingForegroundService : Service() {
     private fun startServerAndEncoder(
         localAddr: InetAddress,
         dashboardIp: String,
-        p2pNet: android.net.Network?
+        p2pNet: android.net.Network?,
+        isPreConnect: Boolean = false
     ) {
         val (targetW, targetH) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, isPortraitMode)
         if (displayManager.displayId <= 0) {
@@ -212,7 +432,7 @@ class CastingForegroundService : Service() {
         }
 
         server?.stop()
-        server = CarbitServer(
+        val newServer = CarbitServer(
             scope = serviceScope,
             onNegotiatedSize = { width, height, fps, bitRate ->
                 serviceScope.launch {
@@ -226,7 +446,7 @@ class CastingForegroundService : Service() {
             },
             onPeerConnected = {
                 serviceScope.launch {
-                    emitLog("已发现并连接车辆设备")
+                    emitLog(if (isPreConnect) "预连成功！仪表通道就绪，点开始投屏即可秒出画面" else "已发现并连接车辆设备")
                 }
             },
             onStreamingChanged = { streaming ->
@@ -241,10 +461,24 @@ class CastingForegroundService : Service() {
             onRequestKeyFrame = {
                 requestImmediateKeyFrame()
             },
+            onBindConflict = { port, msg ->
+                serviceScope.launch {
+                    server?.stop()
+                    server = null
+                    p2pManager.disconnectDirectAp()
+                    releaseWakeLock()
+                    updateState(CastState.ERROR)
+                    bindConflictListener?.invoke(port, msg)
+                    errorListener?.invoke(msg)
+                }
+            },
             onLog = ::emitLog
-        ).apply {
-            start(localAddr, dashboardIp, p2pNet)
+        )
+        val started = newServer.start(localAddr, dashboardIp, p2pNet)
+        if (!started) {
+            return
         }
+        server = newServer
         updateState(CastState.READY)
     }
 
@@ -387,6 +621,8 @@ class CastingForegroundService : Service() {
      * and Amap preview alive so the user can manually cancel/retry without losing routes.
      */
     fun stopCasting(releaseDisplay: Boolean = false, blocking: Boolean = false) {
+        preConnecting = false
+        bleManager.stopScanning()
         server?.stop()
         server = null
         surfaceScaler?.setEncoderSurface(null)
@@ -500,6 +736,8 @@ class CastingForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        bleManager.stopScanning()
+        DashboardNotificationListener.NotificationBridge.unregister()
         stopCasting(releaseDisplay = true, blocking = true)
         persistentLogger?.close()
         persistentLogger = null

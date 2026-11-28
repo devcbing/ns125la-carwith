@@ -1,25 +1,39 @@
 package com.ns125la.carwith.network
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
+import android.net.wifi.WpsInfo
+import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
+import androidx.core.content.ContextCompat
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 
 /**
- * Manages Wi-Fi Direct / Direct-AP (DIRECT-LA-xxxxxx) connection and resolves the
- * local IPv4 + Network object so sockets bypass cellular/VPN routing while keeping 4G active.
+ * Dual-engine dashboard link manager:
+ *  1. Native Wi-Fi Direct P2P (WifiP2pManager + WpsInfo.PBC, same path as OEM WifiDirectService):
+ *     connects silently over dedicated `p2p-*` interface without touching primary Wi-Fi or showing
+ *     the Android 10+ WifiNetworkSpecifier confirmation dialog.
+ *  2. Direct-AP fallback (WifiNetworkSpecifier): connects to DIRECT-LA-xxxxxx SoftAP while keeping
+ *     cellular 4G/5G active.
  */
 class P2pConnectionManager(
     private val context: Context,
@@ -30,11 +44,235 @@ class P2pConnectionManager(
     private var channel: WifiP2pManager.Channel? = null
     private var activeCallback: ConnectivityManager.NetworkCallback? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var p2pReceiver: BroadcastReceiver? = null
+    private var p2pTimeoutRunnable: Runnable? = null
+    private var p2pPollRunnable: Runnable? = null
+    private var p2pAttemptId = 0
+
     fun init() {
         if (channel == null && manager != null) {
             channel = manager.initialize(context, Looper.getMainLooper()) {
                 onLog("WifiP2p channel disconnected")
+                channel = null
             }
+        }
+    }
+
+    fun hasP2pPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.NEARBY_WIFI_DEVICES
+        } else {
+            Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
+     * Connects via native Android Wi-Fi Direct (WifiP2pManager) to the NS125LA dashboard.
+     * Falls back cleanly via [onFailed] if P2P permission is missing or the dashboard peer
+     * does not respond within [timeoutMs].
+     */
+    @SuppressLint("MissingPermission")
+    fun connectViaWifiP2p(
+        ssidHint: String,
+        timeoutMs: Long = 6_500L,
+        onConnected: (network: Network?, localAddr: InetAddress, gatewayIp: String) -> Unit,
+        onFailed: (String) -> Unit
+    ) {
+        if (!hasP2pPermission()) {
+            onFailed("缺少 Wi-Fi Direct 权限")
+            return
+        }
+        init()
+        val mgr = manager
+        val ch = channel
+        if (mgr == null || ch == null) {
+            onFailed("WifiP2pManager 不可用")
+            return
+        }
+
+        cancelWifiP2pAttempt()
+        val attempt = ++p2pAttemptId
+        var connectRequested = false
+        var finished = false
+
+        fun finishSuccess(localAddr: InetAddress, gwIp: String) {
+            if (finished || attempt != p2pAttemptId) return
+            finished = true
+            cleanupP2pListeners()
+            onLog("原生 Wi-Fi Direct 已连通: local=${localAddr.hostAddress}, gw=$gwIp")
+            onConnected(findWifiOrP2pNetwork(), localAddr, gwIp)
+        }
+
+        fun finishFailure(reason: String) {
+            if (finished || attempt != p2pAttemptId) return
+            finished = true
+            cleanupP2pListeners()
+            runCatching { mgr.stopPeerDiscovery(ch, null) }
+            runCatching { mgr.cancelConnect(ch, null) }
+            onFailed(reason)
+        }
+
+        fun pollForP2pInterface(retriesLeft: Int, fallbackGw: String) {
+            if (finished || attempt != p2pAttemptId) return
+            val localAddr = findLocalP2pAddress()
+            if (localAddr != null) {
+                finishSuccess(localAddr, fallbackGw)
+                return
+            }
+            if (retriesLeft <= 0) {
+                finishFailure("P2P 组已建立但未获取到 p2p 网卡 IPv4")
+                return
+            }
+            val r = Runnable { pollForP2pInterface(retriesLeft - 1, fallbackGw) }
+            p2pPollRunnable = r
+            mainHandler.postDelayed(r, 250L)
+        }
+
+        fun verifyConnectionInfo() {
+            if (finished || attempt != p2pAttemptId) return
+            mgr.requestConnectionInfo(ch) { info ->
+                if (finished || attempt != p2pAttemptId) return@requestConnectionInfo
+                if (info != null && info.groupFormed) {
+                    val gw = info.groupOwnerAddress?.hostAddress ?: "192.168.13.1"
+                    pollForP2pInterface(retriesLeft = 16, fallbackGw = gw)
+                }
+            }
+        }
+
+        fun tryConnectMatchingPeer(peers: Collection<WifiP2pDevice>) {
+            if (finished || connectRequested || attempt != p2pAttemptId) return
+            val peer = findMatchingPeer(peers, ssidHint) ?: return
+            connectRequested = true
+            val config = WifiP2pConfig().apply {
+                deviceAddress = peer.deviceAddress
+                wps.setup = WpsInfo.PBC
+                groupOwnerIntent = 0
+            }
+            onLog("原生 P2P 发现仪表: ${peer.deviceName} (${peer.deviceAddress})，正在静默直连...")
+            mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    onLog("原生 P2P 连接请求已发出，等待链路就绪...")
+                    verifyConnectionInfo()
+                }
+
+                override fun onFailure(reason: Int) {
+                    finishFailure("原生 P2P connect 失败 (reason=$reason)")
+                }
+            })
+        }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                if (finished || attempt != p2pAttemptId) return
+                when (intent.action) {
+                    WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                        mgr.requestPeers(ch) { peerList ->
+                            tryConnectMatchingPeer(peerList.deviceList)
+                        }
+                    }
+
+                    WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                        verifyConnectionInfo()
+                    }
+                }
+            }
+        }
+        p2pReceiver = receiver
+        val filter = IntentFilter().apply {
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            context.registerReceiver(receiver, filter)
+        }
+
+        val timeoutTask = Runnable {
+            finishFailure("原生 P2P 扫描/握手超时 (${timeoutMs}ms)")
+        }
+        p2pTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, timeoutMs)
+
+        // Step 1: check if already in the target P2P group
+        mgr.requestGroupInfo(ch) { group ->
+            if (finished || attempt != p2pAttemptId) return@requestGroupInfo
+            if (group != null && matchesGroup(group, ssidHint)) {
+                onLog("检测到已加入目标 P2P 组 (${group.networkName})，直接复用链路")
+                verifyConnectionInfo()
+                return@requestGroupInfo
+            }
+            // Step 2: check cached peers & start fresh P2P discovery
+            onLog("正在通过原生 Wi-Fi Direct 扫描仪表 (${ssidHint.ifBlank { "DIRECT-LA-*" }})...")
+            mgr.requestPeers(ch) { list ->
+                tryConnectMatchingPeer(list.deviceList)
+            }
+            mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    // Wait for WIFI_P2P_PEERS_CHANGED_ACTION
+                }
+
+                override fun onFailure(reason: Int) {
+                    finishFailure("原生 P2P 扫描失败 (reason=$reason)")
+                }
+            })
+        }
+    }
+
+    fun cancelWifiP2pAttempt() {
+        p2pAttemptId++
+        cleanupP2pListeners()
+        val mgr = manager
+        val ch = channel
+        if (mgr != null && ch != null) {
+            runCatching { mgr.stopPeerDiscovery(ch, null) }
+            runCatching { mgr.cancelConnect(ch, null) }
+        }
+    }
+
+    private fun cleanupP2pListeners() {
+        p2pTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        p2pTimeoutRunnable = null
+        p2pPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        p2pPollRunnable = null
+        p2pReceiver?.let {
+            runCatching { context.unregisterReceiver(it) }
+        }
+        p2pReceiver = null
+    }
+
+    private fun matchesGroup(group: WifiP2pGroup, ssidHint: String): Boolean {
+        val netName = group.networkName.orEmpty().uppercase()
+        val ownerName = group.owner?.deviceName.orEmpty().uppercase()
+        val target = ssidHint.trim().uppercase()
+        if (target.isNotEmpty()) {
+            val suffix = target.removePrefix("DIRECT-")
+            if (netName.contains(target) || netName.contains(suffix) || ownerName.contains(suffix)) {
+                return true
+            }
+        }
+        return netName.startsWith("DIRECT-LA-") || ownerName.contains("LA-") || ownerName.contains("NS125")
+    }
+
+    private fun findMatchingPeer(peers: Collection<WifiP2pDevice>, ssidHint: String): WifiP2pDevice? {
+        val target = ssidHint.trim().uppercase()
+        val suffix = target.removePrefix("DIRECT-")
+        if (suffix.length >= 4) {
+            peers.firstOrNull { peer ->
+                val name = peer.deviceName.orEmpty().uppercase()
+                name.contains(target) || name.contains(suffix)
+            }?.let { return it }
+        }
+        return peers.firstOrNull { peer ->
+            val name = peer.deviceName.orEmpty().uppercase()
+            name.startsWith("DIRECT-LA-") ||
+                name.startsWith("LA-") ||
+                name.contains("NS125") ||
+                name.contains("CARBIT") ||
+                name.contains("C34M")
         }
     }
 
@@ -113,6 +351,7 @@ class P2pConnectionManager(
     }
 
     fun disconnectDirectAp() {
+        cancelWifiP2pAttempt()
         val cb = activeCallback ?: return
         activeCallback = null
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

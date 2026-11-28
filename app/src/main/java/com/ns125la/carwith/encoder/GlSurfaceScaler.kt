@@ -1,5 +1,6 @@
 package com.ns125la.carwith.encoder
 
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -9,6 +10,7 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLUtils
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -49,6 +51,28 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     private var uTexMatrixLoc = -1
     private val stMatrix = FloatArray(16)
     private var hasFrame = false
+
+    // 2D overlay shader & texture for heads-up notification banners (WeChat / incoming call)
+    private var overlayProgram = 0
+    private var overlayTexId = 0
+    private var overlayPosLoc = -1
+    private var overlayTexLoc = -1
+    private var overlayActive = false
+    private var overlayAspect = 112f / 640f
+    private val overlayVertexBuffer: FloatBuffer = createFloatBuffer(FloatArray(8))
+    private val overlayTexCoordBuffer: FloatBuffer = createFloatBuffer(
+        floatArrayOf(
+            0f, 1f,
+            1f, 1f,
+            0f, 0f,
+            1f, 0f
+        )
+    )
+    private val dismissOverlayRunnable = Runnable {
+        if (released.get()) return@Runnable
+        overlayActive = false
+        redrawBothSurfaces()
+    }
 
     @Volatile
     private var minEncoderFrameIntervalNs: Long = 1_000_000_000L / 30L
@@ -115,6 +139,63 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         }
     }
 
+    /**
+     * Displays a crisp notification banner (WeChat / incoming call) at the top of both
+     * the dashboard video stream and the local phone preview for [durationMs] milliseconds.
+     */
+    fun showNotificationBanner(bitmap: Bitmap, durationMs: Long = 5_000L) {
+        if (released.get()) {
+            bitmap.recycle()
+            return
+        }
+        glHandler.post {
+            try {
+                if (released.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return@post
+                makePbufferCurrent()
+                if (overlayTexId == 0) {
+                    val ids = IntArray(1)
+                    GLES20.glGenTextures(1, ids, 0)
+                    overlayTexId = ids[0]
+                }
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTexId)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                overlayAspect = bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
+                overlayActive = true
+                glHandler.removeCallbacks(dismissOverlayRunnable)
+                glHandler.postDelayed(dismissOverlayRunnable, durationMs.coerceIn(1_500L, 15_000L))
+                redrawBothSurfaces()
+            } finally {
+                runCatching { bitmap.recycle() }
+            }
+        }
+    }
+
+    private fun redrawBothSurfaces() {
+        if (!hasFrame) return
+        if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+            if (!drawToSurface(previewEglSurface, presentationTimeNs = -1L)) {
+                destroySurface(previewEglSurface)
+                previewEglSurface = EGL14.EGL_NO_SURFACE
+            }
+        }
+        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            val nowNs = System.nanoTime()
+            val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
+            if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+                lastEncoderDrawNs = nowNs
+                lastEncoderPtsNs = ptsNs
+            } else {
+                destroySurface(encoderEglSurface)
+                encoderEglSurface = EGL14.EGL_NO_SURFACE
+            }
+        }
+        makePbufferCurrent()
+    }
+
     fun setPreviewSurface(surface: Surface?) {
         if (released.get()) return
         runSyncOnGlThread {
@@ -161,14 +242,24 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
             encoderEglSurface = EGL14.EGL_NO_SURFACE
 
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                glHandler.removeCallbacks(dismissOverlayRunnable)
+                overlayActive = false
                 makePbufferCurrent()
                 if (oesTexId != 0) {
                     GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
                     oesTexId = 0
                 }
+                if (overlayTexId != 0) {
+                    GLES20.glDeleteTextures(1, intArrayOf(overlayTexId), 0)
+                    overlayTexId = 0
+                }
                 if (program != 0) {
                     GLES20.glDeleteProgram(program)
                     program = 0
+                }
+                if (overlayProgram != 0) {
+                    GLES20.glDeleteProgram(overlayProgram)
+                    overlayProgram = 0
                 }
                 EGL14.eglMakeCurrent(
                     eglDisplay,
@@ -218,6 +309,10 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         aPositionLoc = GLES20.glGetAttribLocation(program, "aPosition")
         aTexCoordLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
         uTexMatrixLoc = GLES20.glGetUniformLocation(program, "uTexMatrix")
+
+        overlayProgram = buildProgram(OVERLAY_VERTEX_SHADER, OVERLAY_FRAGMENT_SHADER)
+        overlayPosLoc = GLES20.glGetAttribLocation(overlayProgram, "aPosition")
+        overlayTexLoc = GLES20.glGetAttribLocation(overlayProgram, "aTexCoord")
 
         val texIds = IntArray(1)
         GLES20.glGenTextures(1, texIds, 0)
@@ -319,10 +414,56 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         GLES20.glDisableVertexAttribArray(aPositionLoc)
         GLES20.glDisableVertexAttribArray(aTexCoordLoc)
 
+        if (overlayActive && overlayTexId != 0 && overlayProgram != 0) {
+            drawOverlayBanner(w, h)
+        }
+
         if (presentationTimeNs > 0L) {
             EGLExt.eglPresentationTimeANDROID(eglDisplay, target, presentationTimeNs)
         }
         return EGL14.eglSwapBuffers(eglDisplay, target)
+    }
+
+    private fun drawOverlayBanner(surfaceW: Int, surfaceH: Int) {
+        // Width = 80% of screen width (or 90% in portrait), aspect-locked, centered near top
+        val widthFrac = if (surfaceW >= surfaceH) 0.78f else 0.90f
+        val bannerPxW = surfaceW * widthFrac
+        val bannerPxH = (bannerPxW * overlayAspect).coerceAtMost(surfaceH * 0.28f)
+
+        val ndcHalfW = bannerPxW / surfaceW.toFloat()
+        val topMarginNdc = 0.06f
+        val topY = 1.0f - topMarginNdc
+        val bottomY = topY - (2.0f * bannerPxH / surfaceH.toFloat())
+
+        overlayVertexBuffer.position(0)
+        overlayVertexBuffer.put(-ndcHalfW)
+        overlayVertexBuffer.put(bottomY)
+        overlayVertexBuffer.put(ndcHalfW)
+        overlayVertexBuffer.put(bottomY)
+        overlayVertexBuffer.put(-ndcHalfW)
+        overlayVertexBuffer.put(topY)
+        overlayVertexBuffer.put(ndcHalfW)
+        overlayVertexBuffer.put(topY)
+        overlayVertexBuffer.position(0)
+
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+
+        GLES20.glUseProgram(overlayProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTexId)
+
+        GLES20.glEnableVertexAttribArray(overlayPosLoc)
+        GLES20.glVertexAttribPointer(overlayPosLoc, 2, GLES20.GL_FLOAT, false, 0, overlayVertexBuffer)
+
+        GLES20.glEnableVertexAttribArray(overlayTexLoc)
+        GLES20.glVertexAttribPointer(overlayTexLoc, 2, GLES20.GL_FLOAT, false, 0, overlayTexCoordBuffer)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES20.glDisableVertexAttribArray(overlayPosLoc)
+        GLES20.glDisableVertexAttribArray(overlayTexLoc)
+        GLES20.glDisable(GLES20.GL_BLEND)
     }
 
     private fun chooseConfig(withRecordable: Boolean): EGLConfig? {
@@ -453,6 +594,25 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
             precision mediump float;
             varying vec2 vTexCoord;
             uniform samplerExternalOES sTexture;
+            void main() {
+                gl_FragColor = texture2D(sTexture, vTexCoord);
+            }
+        """
+
+        private const val OVERLAY_VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec2 aTexCoord;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = aTexCoord;
+            }
+        """
+
+        private const val OVERLAY_FRAGMENT_SHADER = """
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform sampler2D sTexture;
             void main() {
                 gl_FragColor = texture2D(sTexture, vTexCoord);
             }

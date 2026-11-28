@@ -78,6 +78,47 @@ class ProtocolUnitTest {
     }
 
     @Test
+    fun buildPhoneNotificationPayload_withoutIconHasZeroFlagAndJson() {
+        val raw = CarbitServer.buildPhoneNotificationPayload(
+            appName = "微信",
+            title = "张三",
+            content = "出发了吗",
+            dateTime = "18:30",
+            iconPngBytes = null
+        )
+        assertEquals(0.toByte(), raw[0])
+        val json = String(raw, 1, raw.size - 1, StandardCharsets.UTF_8)
+        assert(json.contains("\"appName\":\"微信\""))
+        assert(json.contains("\"title\":\"张三\""))
+        assert(json.contains("\"context\":\"出发了吗\""))
+        assert(json.contains("\"dateTime\":\"18:30\""))
+    }
+
+    @Test
+    fun buildPhoneNotificationPayload_withIconPrependsLeHeader() {
+        val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D)
+        val raw = CarbitServer.buildPhoneNotificationPayload(
+            appName = "来电提醒",
+            title = "13800138000",
+            content = "正在来电",
+            dateTime = "18:31",
+            iconPngBytes = fakePng
+        )
+        // [0x01] + [2B LE format=1] + [4B LE len=5] + [5B png] + [json]
+        assertArrayEquals(
+            byteArrayOf(
+                0x01,
+                0x01, 0x00,
+                0x05, 0x00, 0x00, 0x00
+            ),
+            raw.copyOfRange(0, 7)
+        )
+        assertArrayEquals(fakePng, raw.copyOfRange(7, 12))
+        val json = String(raw, 12, raw.size - 12, StandardCharsets.UTF_8)
+        assert(json.contains("\"context\":\"正在来电\""))
+    }
+
+    @Test
     fun rsaHuidHelper_encryptsAndDecryptsWithPublicKey() {
         val huid = "DC0D30363C41"
         val enc = RsaHuidHelper.encryptHuid(huid)

@@ -21,8 +21,17 @@
 
     <string name="settings_title">设置与调试</string>
     <string name="settings_section_connection">车机连接配置</string>
+    <string name="switch_auto_preconnect">BLE 感知自动预连（靠近车辆提前握手）</string>
+    <string name="switch_prefer_wifi_p2p">优先原生 Wi-Fi Direct 静默直连（免弹窗）</string>
+    <string name="settings_section_notify">仪表消息推送（微信 / 来电）</string>
     <string name="settings_section_debug">权限与调试工具</string>
     <string name="settings_section_logs">实时运行日志</string>
+    <string name="notification_listener_label">NS125LA 仪表消息推送</string>
+    <string name="action_grant_notify_access">开启通知使用权（微信 / 来电弹窗）</string>
+    <string name="action_grant_notify_access_done">通知使用权：已授权</string>
+    <string name="switch_push_wechat">推送微信消息到仪表</string>
+    <string name="switch_push_call">推送来电提醒到仪表</string>
+    <string name="action_test_notify">发送测试横幅（预览屏 / 仪表立即可见）</string>
     <string name="hint_dashboard_ip">仪表 IP（默认 192.168.13.1）</string>
     <string name="hint_ssid">车机热点 SSID</string>
     <string name="hint_passphrase">热点密码</string>
@@ -32,6 +41,7 @@
     <string name="action_battery_opt_done">后台保活：已忽略电池优化</string>
     <string name="action_request_perms">重新申请系统权限</string>
     <string name="action_reset_display">重置虚拟屏</string>
+    <string name="action_probe_dashboard">探测仪表能力与参数（需已连车机）</string>
     <string name="action_copy_logs">复制</string>
     <string name="action_clear_logs">清空</string>
 </resources>

@@ -10,6 +10,7 @@ local.properties
 # Reverse-engineering samples & extracted artifacts (not for repo)
 samples/
 extracted/
+pulled_logs/
 *.apk
 *.pcap
 *.dex

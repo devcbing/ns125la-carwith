@@ -11,9 +11,11 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.Settings
 import android.transition.TransitionManager
 import android.view.Gravity
 import android.view.MotionEvent
@@ -25,6 +27,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.databinding.ActivityMainBinding
@@ -52,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     ) { results ->
         castService?.appendExternalLog("权限结果: $results")
         renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
+        castService?.startBleAutoPreConnect()
     }
 
     private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
@@ -79,6 +83,11 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                     }
                 }
+                bindConflictListener = { port, msg ->
+                    runOnUiThread {
+                        showPortConflictDialog(port, msg)
+                    }
+                }
                 displaySizeListener = { w, h, portrait ->
                     runOnUiThread {
                         renderOrientation(portrait)
@@ -104,6 +113,7 @@ class MainActivity : AppCompatActivity() {
                 svc.launchAmapOnVirtualDisplay()
                 updatePlaceholderVisibility()
             }
+            svc.startBleAutoPreConnect()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -135,6 +145,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
+        castService?.startBleAutoPreConnect()
     }
 
     private fun setupFloatingShadow() {
@@ -154,9 +165,13 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnToggleCast.setOnClickListener {
             val svc = castService ?: return@setOnClickListener
-            val isWorking = svc.castState == CastingForegroundService.CastState.CONNECTING ||
-                svc.castState == CastingForegroundService.CastState.READY ||
-                svc.castState == CastingForegroundService.CastState.STREAMING
+            val isPreConnectedPortrait =
+                svc.castState == CastingForegroundService.CastState.READY && svc.isPortraitMode
+            val isWorking = !isPreConnectedPortrait && (
+                svc.castState == CastingForegroundService.CastState.CONNECTING ||
+                    svc.castState == CastingForegroundService.CastState.READY ||
+                    svc.castState == CastingForegroundService.CastState.STREAMING
+                )
             if (!isWorking) {
                 svc.startCasting(prefs.dashboardIp, prefs.ssid, prefs.passphrase)
                 if (!svc.isVirtualDisplayActive && svc.isShizukuReady()) {
@@ -380,7 +395,9 @@ class MainActivity : AppCompatActivity() {
         binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
         binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(dotColor)
 
-        if (isWorking) {
+        val isPreConnectedPortrait =
+            state == CastingForegroundService.CastState.READY && castService?.isPortraitMode == true
+        if (isWorking && !isPreConnectedPortrait) {
             if (state == CastingForegroundService.CastState.STREAMING) {
                 binding.btnToggleCast.setText(R.string.action_stop_cast)
             } else {
@@ -395,7 +412,11 @@ class MainActivity : AppCompatActivity() {
                 ContextCompat.getColor(this, R.color.white)
             )
         } else {
-            binding.btnToggleCast.setText(R.string.action_start_cast)
+            if (isPreConnectedPortrait) {
+                binding.btnToggleCast.text = "立即投屏（已预连）"
+            } else {
+                binding.btnToggleCast.setText(R.string.action_start_cast)
+            }
             binding.btnToggleCast.setIconResource(R.drawable.ic_cast_play)
             binding.btnToggleCast.backgroundTintList = ColorStateList.valueOf(
                 ContextCompat.getColor(this, R.color.accent_cyan)
@@ -407,6 +428,36 @@ class MainActivity : AppCompatActivity() {
 
         binding.ridingSceneBg.setRidingActive(isWorking)
         updatePlaceholderVisibility()
+    }
+
+    private fun showPortConflictDialog(port: Int, message: String) {
+        val oemPkg = "com.sundirohonda.app"
+        val hasOemApp = runCatching {
+            packageManager.getPackageInfo(oemPkg, 0)
+            true
+        }.getOrDefault(false)
+
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle("投屏端口 $port 被占用")
+            .setMessage(
+                "$message\n\n原因：原厂新大洲本田 App 会在后台常驻占用 10920–10922 端口，仅划掉后台任务可能无法释放，需要点一次「强行停止」。"
+            )
+            .setNegativeButton("知道了", null)
+
+        if (hasOemApp) {
+            builder.setPositiveButton("去强停原厂 App") { _, _ ->
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$oemPkg")
+                        }
+                    )
+                }.onFailure {
+                    Toast.makeText(this, "无法打开原厂 App 详情页，请手动在系统设置中强行停止", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        builder.show()
     }
 
     private fun renderOrientation(isPortrait: Boolean) {
@@ -422,6 +473,10 @@ class MainActivity : AppCompatActivity() {
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms += Manifest.permission.BLUETOOTH_SCAN
+            perms += Manifest.permission.BLUETOOTH_CONNECT
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms += Manifest.permission.NEARBY_WIFI_DEVICES
             perms += Manifest.permission.POST_NOTIFICATIONS
@@ -436,6 +491,7 @@ class MainActivity : AppCompatActivity() {
             setPreviewSurface(null)
             stateListener = null
             errorListener = null
+            bindConflictListener = null
             displaySizeListener = null
         }
         runCatching { unbindService(serviceConn) }

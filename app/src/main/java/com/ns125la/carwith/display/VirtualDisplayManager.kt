@@ -470,7 +470,11 @@ class VirtualDisplayManager(private val context: Context) {
                 addCategory(Intent.CATEGORY_LAUNCHER)
                 setClassName(packageName, "com.autonavi.map.activity.SplashActivity")
             }
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+        )
 
         if (isShizukuReady()) {
             val comp = launchIntent.component?.flattenToShortString()
@@ -497,7 +501,8 @@ class VirtualDisplayManager(private val context: Context) {
         val cmd = arrayOf(
             "am", "start",
             "--display", targetDisplayId.toString(),
-            "--activity-multiple-task",
+            "--activity-exclude-from-recents",
+            "--activity-single-top",
             "-n", component
         )
         return runShizukuCmd(cmd)

@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.net.BindException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -32,6 +33,7 @@ class CarbitServer(
     private val onPeerConnected: () -> Unit = {},
     private val onStreamingChanged: (Boolean) -> Unit = {},
     private val onRequestKeyFrame: () -> Unit = {},
+    private val onBindConflict: (port: Int, message: String) -> Unit = { _, _ -> },
     private val onLog: (String) -> Unit
 ) {
     private data class EncodedFrame(
@@ -42,6 +44,14 @@ class CarbitServer(
 
     private val frameQueue = LinkedBlockingQueue<EncodedFrame>(MAX_QUEUE_FRAMES)
     private val activeDataSockets = mutableSetOf<Socket>()
+    private val pxcWriteLock = Any()
+
+    @Volatile
+    private var activePxcOutput: java.io.OutputStream? = null
+
+    @Volatile
+    var isDashboardNotifyEnabled: Boolean = false
+        private set
 
     private var pxcServer: ServerSocket? = null
     private var rvCtrlServer: ServerSocket? = null
@@ -106,13 +116,31 @@ class CarbitServer(
         localP2pAddr: InetAddress,
         dashboardIp: String = "192.168.13.1",
         p2pNetwork: Network? = null
-    ) {
+    ): Boolean {
         stop()
 
-        // 1. Start local listeners on 10922, 10921, 10920
-        pxcServer = ServerSocket(RvProtocol.PORT_PXC_CTRL, 4, localP2pAddr)
-        rvCtrlServer = ServerSocket(RvProtocol.PORT_RV_CTRL, 4, localP2pAddr)
-        rvDataServer = ServerSocket(RvProtocol.PORT_RV_DATA, 4, localP2pAddr)
+        // 1. Start local listeners on 10922, 10921, 10920 with SO_REUSEADDR
+        var bindingPort = RvProtocol.PORT_PXC_CTRL
+        try {
+            bindingPort = RvProtocol.PORT_PXC_CTRL
+            pxcServer = openReusableServerSocket(localP2pAddr, RvProtocol.PORT_PXC_CTRL)
+            bindingPort = RvProtocol.PORT_RV_CTRL
+            rvCtrlServer = openReusableServerSocket(localP2pAddr, RvProtocol.PORT_RV_CTRL)
+            bindingPort = RvProtocol.PORT_RV_DATA
+            rvDataServer = openReusableServerSocket(localP2pAddr, RvProtocol.PORT_RV_DATA)
+        } catch (e: BindException) {
+            stop()
+            val msg = "端口 $bindingPort 已被占用（通常是新大洲本田原厂 App 在后台运行），请先强行停止原厂 App"
+            onLog("BindException on port $bindingPort: ${e.message}")
+            onBindConflict(bindingPort, msg)
+            return false
+        } catch (e: Exception) {
+            stop()
+            val msg = "监听端口 $bindingPort 失败: ${e.message}"
+            onLog(msg)
+            onBindConflict(bindingPort, msg)
+            return false
+        }
         onLog("Listening on ${localP2pAddr.hostAddress}: 10922 / 10921 / 10920")
 
         jobs += scope.launch(Dispatchers.IO) { acceptPxcLoop() }
@@ -122,6 +150,14 @@ class CarbitServer(
         // 2. Connect to dashboard:10930 for pre-handshake
         jobs += scope.launch(Dispatchers.IO) {
             perform10930Handshake(dashboardIp, p2pNetwork)
+        }
+        return true
+    }
+
+    private fun openReusableServerSocket(bindAddr: InetAddress, port: Int): ServerSocket {
+        return ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(bindAddr, port), 4)
         }
     }
 
@@ -133,6 +169,10 @@ class CarbitServer(
         if (wasStreaming) onStreamingChanged(false)
         jobs.forEach { it.cancel() }
         jobs.clear()
+        synchronized(pxcWriteLock) {
+            activePxcOutput = null
+        }
+        isDashboardNotifyEnabled = false
         synchronized(activeDataSockets) {
             activeDataSockets.forEach { runCatching { it.close() } }
             activeDataSockets.clear()
@@ -147,28 +187,35 @@ class CarbitServer(
     }
 
     private fun perform10930Handshake(dashboardIp: String, network: Network?) {
-        try {
-            val sock = Socket()
-            network?.bindSocket(sock)
-            sock.connect(InetSocketAddress(dashboardIp, RvProtocol.PORT_MDNS_HANDSHAKE), 3000)
-            sock.soTimeout = 5000
-            val json = JSONObject().apply {
-                put("phoneType", "Android")
-                put("packageName", "com.sundirohonda.app")
-            }.toString()
-            val req = CmdBaseHead(
-                CmdBaseHead.CMD_MDNS_HANDSHAKE_REQ,
-                json.toByteArray(StandardCharsets.UTF_8)
-            )
-            req.writeTo(sock.getOutputStream())
-            val rly = CmdBaseHead.readFrom(sock.getInputStream())
-            val rlyStr = String(rly.payload, StandardCharsets.UTF_8)
-            onLog("10930 handshake OK: $rlyStr")
-            onPeerConnected()
-            sock.close()
-        } catch (e: Exception) {
-            onLog("10930 handshake error: ${e.message}")
-            Log.e(TAG, "10930 handshake error", e)
+        val maxAttempts = 3
+        for (attempt in 1..maxAttempts) {
+            try {
+                val sock = Socket()
+                network?.bindSocket(sock)
+                sock.connect(InetSocketAddress(dashboardIp, RvProtocol.PORT_MDNS_HANDSHAKE), 3000)
+                sock.soTimeout = 5000
+                val json = JSONObject().apply {
+                    put("phoneType", "Android")
+                    put("packageName", "com.sundirohonda.app")
+                }.toString()
+                val req = CmdBaseHead(
+                    CmdBaseHead.CMD_MDNS_HANDSHAKE_REQ,
+                    json.toByteArray(StandardCharsets.UTF_8)
+                )
+                req.writeTo(sock.getOutputStream())
+                val rly = CmdBaseHead.readFrom(sock.getInputStream())
+                val rlyStr = String(rly.payload, StandardCharsets.UTF_8)
+                onLog("10930 handshake OK: $rlyStr")
+                onPeerConnected()
+                sock.close()
+                return
+            } catch (e: Exception) {
+                onLog("10930 handshake error ($attempt/$maxAttempts): ${e.message}")
+                Log.e(TAG, "10930 handshake error", e)
+                if (attempt < maxAttempts) {
+                    runCatching { Thread.sleep(600) }
+                }
+            }
         }
     }
 
@@ -179,28 +226,95 @@ class CarbitServer(
         }
     }
 
+    /**
+     * Actively sends read-only ECP_P2C_QUERY_* probes over the active 10922 PXC channel
+     * so we can see in logs whether the NS125LA firmware supports themes, wallpapers, etc.
+     */
+    fun probeDashboardCapabilities(): Boolean {
+        val out = synchronized(pxcWriteLock) { activePxcOutput } ?: return false
+        scope.launch(Dispatchers.IO) {
+            val probes = listOf(
+                0x00020530 to "QUERY_THEME_INFO",
+                0x00020510 to "QUERY_WALLPAPER_INFO",
+                0x00020570 to "QUERY_AI_PET_INFO"
+            )
+            onLog("开始探测仪表能力 (${probes.size} 项)...")
+            for ((cmdId, label) in probes) {
+                try {
+                    synchronized(pxcWriteLock) {
+                        if (activePxcOutput !== out) return@launch
+                        CmdBaseHead(cmdId).writeTo(out)
+                    }
+                    onLog("PXC probe sent 0x%08X ($label)".format(cmdId))
+                    Thread.sleep(150)
+                } catch (e: Exception) {
+                    onLog("PXC probe $label 失败: ${e.message}")
+                    break
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Pushes a phone notification (WeChat / incoming call) to the NS125LA dashboard
+     * using OEM command ECP_P2C_PHONE_NOTIFICATION_MESSAGE (0x00020420).
+     */
+    fun sendPhoneNotification(
+        appName: String,
+        title: String,
+        content: String,
+        dateTime: String,
+        iconPngBytes: ByteArray? = null,
+        force: Boolean = false
+    ): Boolean {
+        val out = synchronized(pxcWriteLock) { activePxcOutput } ?: return false
+        if (!force && !isDashboardNotifyEnabled) return false
+        val payload = buildPhoneNotificationPayload(appName, title, content, dateTime, iconPngBytes)
+        scope.launch(Dispatchers.IO) {
+            try {
+                synchronized(pxcWriteLock) {
+                    if (activePxcOutput !== out) return@launch
+                    CmdBaseHead(CMD_P2C_PHONE_NOTIFICATION_MESSAGE, payload).writeTo(out)
+                }
+                onLog("已推送通知到仪表 [$appName] $title: ${content.take(40)} (icon=${iconPngBytes?.size ?: 0}B)")
+            } catch (e: Exception) {
+                onLog("推送通知到仪表失败: ${e.message}")
+            }
+        }
+        return true
+    }
+
     private fun handlePxcClient(sock: Socket) {
         onLog("PXC client connected: ${sock.inetAddress.hostAddress}")
         onPeerConnected()
+        val output = sock.getOutputStream()
         try {
             sock.tcpNoDelay = true
             val input = sock.getInputStream()
-            val output = sock.getOutputStream()
             var isFirstPacket = true
             while (true) {
                 val cmd = CmdBaseHead.readFrom(input)
                 val hexCmd = "0x%08X".format(cmd.cmdType)
-                val preview = if (cmd.payload.isNotEmpty() && cmd.payload[0] == '{'.code.toByte()) {
-                    String(cmd.payload, StandardCharsets.UTF_8).take(160)
+                val isJsonOrText = cmd.payload.isNotEmpty() &&
+                    (cmd.payload[0] == '{'.code.toByte() || cmd.payload[0] == '['.code.toByte())
+                val preview = if (isJsonOrText) {
+                    String(cmd.payload, StandardCharsets.UTF_8).take(4096)
                 } else {
                     "len=${cmd.payload.size}"
                 }
-                onLog("PXC recv $hexCmd ($preview)")
+                if (cmd.cmdType != CmdBaseHead.CMD_HEARTBEAT && cmd.cmdType != CmdBaseHead.CMD_R2A_SCREEN_TOUCH) {
+                    onLog("PXC recv $hexCmd ($preview)")
+                }
 
                 if (isFirstPacket && cmd.cmdType != CmdBaseHead.CMD_HEARTBEAT && (cmd.cmdType and 0x0000FFFF) == 0) {
                     isFirstPacket = false
+                    if (cmd.cmdType == CMD_PXC_P2C_CHANNEL_INIT) {
+                        synchronized(pxcWriteLock) { activePxcOutput = output }
+                        onLog("PXC P2C 主动推送通道就绪 (0x00020000)")
+                    }
                     val ackCmd = cmd.cmdType + 1
-                    CmdBaseHead(ackCmd).writeTo(output)
+                    synchronized(pxcWriteLock) { CmdBaseHead(ackCmd).writeTo(output) }
                     onLog("PXC connect ack 0x%08X".format(ackCmd))
                     continue
                 }
@@ -208,12 +322,39 @@ class CarbitServer(
 
                 when (cmd.cmdType) {
                     CmdBaseHead.CMD_HEARTBEAT -> {
-                        CmdBaseHead(CmdBaseHead.CMD_HEARTBEAT + 1).writeTo(output)
+                        synchronized(pxcWriteLock) {
+                            CmdBaseHead(CmdBaseHead.CMD_HEARTBEAT + 1).writeTo(output)
+                        }
+                    }
+                    CMD_PXC_UNSUPPORT -> {
+                        onLog("PXC: dashboard replied UNSUPPORT (0x80000010)")
                     }
                     0x00010010 -> { // ECP_C2P_CLIENT_INFO -> 0x00010011 with phone JSON + RSA HUID
                         val replyBytes = buildClientInfoReply(cmd.payload)
-                        CmdBaseHead(0x00010011, replyBytes).writeTo(output)
+                        synchronized(pxcWriteLock) {
+                            CmdBaseHead(0x00010011, replyBytes).writeTo(output)
+                        }
                         onLog("PXC ack 0x00010011 (len=${replyBytes.size})")
+                    }
+                    CMD_C2P_CHECK_SN -> {
+                        synchronized(pxcWriteLock) {
+                            CmdBaseHead(CMD_C2P_CHECK_SN + 1).writeTo(output)
+                        }
+                        val sn = runCatching {
+                            JSONObject(String(cmd.payload, StandardCharsets.UTF_8)).optString("sn", "")
+                        }.getOrDefault("")
+                        onLog("PXC ack 0x000103E1 (sn=$sn) -> 立即回复 SN 校验通过以消除 10s 等待")
+                        sendCheckSnResult(sn)
+                    }
+                    CMD_C2P_REQUEST_PHONE_NOTIFY -> {
+                        val enabled = runCatching {
+                            JSONObject(String(cmd.payload, StandardCharsets.UTF_8)).optInt("enabled", 0) == 1
+                        }.getOrDefault(false)
+                        isDashboardNotifyEnabled = enabled
+                        synchronized(pxcWriteLock) {
+                            CmdBaseHead(CMD_C2P_REQUEST_PHONE_NOTIFY + 1).writeTo(output)
+                        }
+                        onLog("仪表消息推送开关 -> enabled=$enabled (已回复 0x00010741)")
                     }
                     CmdBaseHead.CMD_R2A_MIRROR_START -> {
                         onLog("PXC: MIRROR_START")
@@ -232,7 +373,7 @@ class CarbitServer(
                     else -> {
                         if (needReceiveReply(cmd.cmdType)) {
                             val ackCmd = cmd.cmdType + 1
-                            CmdBaseHead(ackCmd).writeTo(output)
+                            synchronized(pxcWriteLock) { CmdBaseHead(ackCmd).writeTo(output) }
                             onLog("PXC ack 0x%08X".format(ackCmd))
                         }
                     }
@@ -241,6 +382,9 @@ class CarbitServer(
         } catch (e: Exception) {
             onLog("PXC client closed: ${e.message}")
         } finally {
+            synchronized(pxcWriteLock) {
+                if (activePxcOutput === output) activePxcOutput = null
+            }
             runCatching { sock.close() }
         }
     }
@@ -259,10 +403,6 @@ class CarbitServer(
             sock.tcpNoDelay = true
             val input = sock.getInputStream()
             val output = sock.getOutputStream()
-            var width = 800
-            var height = 480
-            var fps = 30
-            var bitRate = 3_000_000
 
             while (true) {
                 val req = RvProtocol.ReqBase.readFrom(input)
@@ -273,10 +413,10 @@ class CarbitServer(
                 when (req.cmdType) {
                     RvProtocol.REQ_RV_CONFIG_CAPTURE -> {
                         val cfg = RvProtocol.ReqConfigCapture.parse(payload)
-                        width = if (cfg.realDeviceWidth > 0) cfg.realDeviceWidth.toInt() else 800
-                        height = if (cfg.realDeviceHeight > 0) cfg.realDeviceHeight.toInt() else 480
-                        fps = if (cfg.wantFps in 10..60) cfg.wantFps else 30
-                        bitRate = if (cfg.bitRate > 100_000) cfg.bitRate else 3_000_000
+                        val width = if (cfg.realDeviceWidth > 0) cfg.realDeviceWidth.toInt() else 800
+                        val height = if (cfg.realDeviceHeight > 0) cfg.realDeviceHeight.toInt() else 480
+                        val fps = if (cfg.wantFps in 10..60) cfg.wantFps else 30
+                        val bitRate = if (cfg.bitRate > 100_000) cfg.bitRate else 3_000_000
                         isMovieMode = false
                         onLog(
                             "RV ConfigCapture: ${width}x${height} @${fps}fps " +
@@ -357,6 +497,13 @@ class CarbitServer(
             onLog("RV Data closed: ${e.message}")
         } finally {
             synchronized(activeDataSockets) { activeDataSockets.remove(sock) }
+            val hasOtherDataSocket = synchronized(activeDataSockets) { activeDataSockets.isNotEmpty() }
+            if (!hasOtherDataSocket && isStreaming) {
+                isStreaming = false
+                frameQueue.clear()
+                awaitingKeyFrame = true
+                onStreamingChanged(false)
+            }
             runCatching { sock.close() }
         }
     }
@@ -461,6 +608,27 @@ class CarbitServer(
         }
     }
 
+    private fun sendCheckSnResult(sn: String) {
+        val out = synchronized(pxcWriteLock) { activePxcOutput } ?: return
+        val json = buildString {
+            append("{\"isOk\":true,\"errCode\":0,\"errMsg\":\"\",")
+            append("\"id\":\"").append(escapeJson(sn)).append("\",")
+            append("\"client_set\":\"\"}")
+        }
+        val payload = json.toByteArray(StandardCharsets.UTF_8)
+        scope.launch(Dispatchers.IO) {
+            try {
+                synchronized(pxcWriteLock) {
+                    if (activePxcOutput !== out) return@launch
+                    CmdBaseHead(CMD_P2C_CHECK_SN_RESULT, payload).writeTo(out)
+                }
+                onLog("PXC sent 0x000201C0 (CHECK_SN_RESULT isOk=true)")
+            } catch (e: Exception) {
+                onLog("PXC send CHECK_SN_RESULT 失败: ${e.message}")
+            }
+        }
+    }
+
     private fun buildClientInfoReply(reqPayload: ByteArray): ByteArray {
         val reqJson = runCatching {
             JSONObject(String(reqPayload, StandardCharsets.UTF_8))
@@ -489,19 +657,85 @@ class CarbitServer(
     }
 
     private fun needReceiveReply(cmdType: Int): Boolean {
+        // Odd cmdTypes are responses (req + 1) to our own P2C probes/requests, never ACK them.
+        if ((cmdType and 1) != 0) return false
+        val highByte = cmdType and 0xFF000000.toInt()
+        // 0x80xxxxxx = error/unsupport notifications (e.g. 0x80000010 ECP_UNSUPPORT),
+        // 0x60xxxxxx = one-way push notifications; replying causes ping-pong loops.
+        if (highByte == 0x80000000.toInt() || highByte == 0x60000000) return false
         return when (cmdType) {
             0x00040010,
             0x00030020,
             0x00030030,
             0x00030040,
             0x000102B0 -> false
-            else -> (cmdType and 0xFF000000.toInt()) != 0x60000000
+            else -> true
         }
     }
 
     companion object {
         private const val TAG = "CarbitServer"
+        private const val CMD_PXC_P2C_CHANNEL_INIT = 0x00020000
+        private const val CMD_C2P_CHECK_SN = 0x000103E0
+        private const val CMD_P2C_CHECK_SN_RESULT = 0x000201C0
+        private const val CMD_PXC_UNSUPPORT = 0x80000010.toInt()
+        const val CMD_C2P_REQUEST_PHONE_NOTIFY = 0x00010740
+        const val CMD_P2C_PHONE_NOTIFICATION_MESSAGE = 0x00020420
         private const val MAX_QUEUE_FRAMES = 3
         private const val FRAME_POLL_TIMEOUT_MS = 15L
+
+        /**
+         * Builds the binary + UTF-8 JSON payload for ECP_P2C_PHONE_NOTIFICATION_MESSAGE (0x00020420):
+         * - Without icon: [0x00] + [UTF-8 JSON]
+         * - With PNG icon: [0x01] + [2B LE format=1] + [4B LE pngLen] + [pngBytes] + [UTF-8 JSON]
+         * JSON fields match OEM NotifyInfo: appName, title, context, dateTime.
+         */
+        fun buildPhoneNotificationPayload(
+            appName: String,
+            title: String,
+            content: String,
+            dateTime: String,
+            iconPngBytes: ByteArray? = null
+        ): ByteArray {
+            val jsonStr = buildString {
+                append("{\"appName\":\"").append(escapeJson(appName)).append("\",")
+                append("\"title\":\"").append(escapeJson(title)).append("\",")
+                append("\"context\":\"").append(escapeJson(content)).append("\",")
+                append("\"dateTime\":\"").append(escapeJson(dateTime)).append("\"}")
+            }
+            val jsonBytes = jsonStr.toByteArray(StandardCharsets.UTF_8)
+
+            val iconHeader = if (iconPngBytes != null && iconPngBytes.isNotEmpty()) {
+                java.nio.ByteBuffer.allocate(1 + 2 + 4 + iconPngBytes.size)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .put(1.toByte())
+                    .putShort(1.toShort())
+                    .putInt(iconPngBytes.size)
+                    .put(iconPngBytes)
+                    .array()
+            } else {
+                byteArrayOf(0)
+            }
+            return iconHeader + jsonBytes
+        }
+
+        private fun escapeJson(value: String): String {
+            val sb = StringBuilder(value.length)
+            for (ch in value) {
+                when (ch) {
+                    '\\' -> sb.append("\\\\")
+                    '"' -> sb.append("\\\"")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (ch.code < 0x20) {
+                        sb.append("\\u%04x".format(ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+            return sb.toString()
+        }
     }
 }

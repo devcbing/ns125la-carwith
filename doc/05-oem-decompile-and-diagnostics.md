@@ -107,3 +107,53 @@ $adb = "D:\software\sdk\android-sdk\platform-tools\adb.exe"
 | `RV Data connected: ... (movieMode=...)` | 确认 `10920` 视频通道实际运行在 MovieMode 还是 NormalMode。 |
 | `帧队列溢出丢帧 (累计=N)，已触发 IDR 关键帧恢复防花屏` | 若实车仍有频繁溢出，说明 Wi-Fi 链路抖动或码率偏高，可据此进一步下调 `bitRate` 或排查车机 Wi-Fi 干扰。 |
 | `RV Data closed: ...` | 检查是否出现 `SocketTimeoutException`（9 秒超时断流）或车机主动断链。 |
+
+---
+
+## 4. NS125LA 实车联调与能力摸底结论（2026-11-28 实测）
+
+通过手机本地持久化日志与「探测仪表能力」功能，已对实车 NS125LA 仪表完成完整参数采集与指令探测。
+
+### 4.1 仪表硬件与协议身份（`10922` 端口 `0x00010010` 实测）
+
+| 字段 | 实测值 | 含义 |
+| :--- | :--- | :--- |
+| `sdkVersion` / `pxcVersion` | `1.0.13.3` / `1.0.2` | 车机端亿连 SDK 与 PXC 协议版本 |
+| `uuid` / `channel` | `C34M` / `37511` | 新大洲本田 NS125LA 车机标识与渠道号 |
+| `productType` / `screenType` | `3` / `1` | 摩托车仪表形态 |
+| `version_name` | `V0.0.1` | 仪表亿连模块版本号 |
+| `supportScreenMirroring` | `true` | 支持无线投屏 |
+| `supportThirdPartyApp` / `supportLandscapeAdaptive` | `true` / `true` | 支持第三方应用与横屏自适应 |
+| `supportScreenTouch` | `false` | 仪表屏幕无触控 |
+| `supportBTCall` / `supportMic` | `false` / `false` | 仪表无蓝牙通话与麦克风 |
+| `supportHID` | `true` | 支持车把按键（HID）输入 |
+| `supportOTAUpdate` | `true` | 支持 OTA 固件升级通道 |
+| `supportSyncCorrectTime` | `true` | 支持手机向仪表校准时间 |
+| `socketTimeoutPeriodWifi` | `9` | Wi-Fi 数据通道超时时间 9 秒 |
+| `supportFunction` | `128` (`0x80`) | 功能位掩码 |
+
+### 4.2 视频流通道实测参数（`10921` 端口 `0x0010`）
+
+- 实测报文解析：`800x480`，`rawWantFps = 0`，`bitRate = 4,194,304 bps`（4 Mbps），`extProto = 0`。
+- **关键结论**：NS125LA 仪表**不触发 `0x0060` 扩展协议**，固定运行在 **NormalMode（`movieMode = false`）**，通过 `0x0072` 逐帧拉流，期望每帧为 **`[4B LE size] + [纯 H.264 Annex-B]`**（无 `+8`、无尾部 8 字节时间戳）。
+
+### 4.3 仪表不支持的功能（主动探测实测）
+
+向 `10922` 发送以下只读探测指令后，仪表均返回 `0x80000010 (ECP_UNSUPPORT)`：
+- `0x00020530` (`ECP_P2C_QUERY_THEME_INFO`) — **不支持**原厂协议换主题
+- `0x00020510` (`ECP_P2C_QUERY_WALLPAPER_INFO`) — **不支持**原厂协议换壁纸
+- `0x00020570` (`ECP_P2C_QUERY_AI_PET_INFO`) — **不支持** AI 宠物
+
+> **协议避坑**：`0x80xxxxxx`（如 `0x80000010 ECP_UNSUPPORT`）和 `0x60xxxxxx` 以及所有奇数响应包（`cmdType & 1 == 1`）**绝不能自动回 ACK（`cmdType + 1`）**，否则车机收到无效 ACK 后会再次回 `0x80000010`，形成死循环 ping-pong 刷屏。`CarbitServer.needReceiveReply` 已彻底过滤。
+
+### 4.4 仪表主动请求且原生支持的 4 大可扩展能力（实车已捕获）
+
+连车后仪表主动向手机发送了以下 `C2P` 指令，说明 NS125LA 固件原生实现了对应 UI 与功能，后续可直接按需接入：
+
+| 指令 ID | 原厂类名 | 实测载荷 | 可实现的新玩法 |
+| :--- | :--- | :--- | :--- |
+| `0x00010040` | `ECP_C2P_ENABLE_DOWNLOAD_PHONE_HUD` | `{"supportFunction":1,"maxNaviIcon":80}` | **原生简易导航 HUD**：直接向仪表原生界面推送转向箭头（最多 80 种图标）、距离、路名、电子眼，无需全屏视频流。 |
+| `0x00010450` | `ECP_C2P_QUERY_TIME` | `len=0` | **自动精准校时**：每次连车自动把手机当前时间同步给仪表时钟。 |
+| `0x00010630` | `ECP_C2P_QUERY_WEATHER` | `len=0` | **仪表原生天气显示**：向仪表推送当前定位城市天气与温度。 |
+| `0x00010740` | `ECP_C2P_REQUEST_PHONE_SYSTEM_MESSAGE_NOTIFICATION` | `{"enabled":1}` | 实测 `0x00020420` 虽返回 `0x00020421` ACK，但投屏期间仪表不渲染原生弹窗；改为在 OpenGL 投屏流顶部直接叠加悬浮横幅（方案 A），仪表和预览屏 100% 可见。 |
+| `0x000103E0` | `ECP_C2P_CHECK_SN` | `{"sn":"..."}` | **10 秒首帧卡顿元凶**：仪表发 `0x000103E0` 后会阻塞等待手机通过 `0x000201C0 (ECP_P2C_CHECK_SN_RESULT)` 回复 `{"isOk":true,"errCode":0,"errMsg":"","id":"<sn>","client_set":""}`，否则硬等 ~10.3 秒超时才发 `RV DataStart (0x0070)`。立即回 `0x000201C0` 后可秒出画面。 |

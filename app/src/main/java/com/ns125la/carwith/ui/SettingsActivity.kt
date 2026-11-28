@@ -24,6 +24,7 @@ import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.databinding.ActivitySettingsBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.service.CastingForegroundService
+import com.ns125la.carwith.service.DashboardNotificationListener
 import rikka.shizuku.Shizuku
 
 class SettingsActivity : AppCompatActivity() {
@@ -95,6 +96,7 @@ class SettingsActivity : AppCompatActivity() {
         loadSavedConfig()
         updateShizukuUi()
         updateBatteryOptUi()
+        updateNotifyAccessUi()
         setupClicks()
 
         val svcIntent = Intent(this, CastingForegroundService::class.java)
@@ -105,12 +107,17 @@ class SettingsActivity : AppCompatActivity() {
         super.onResume()
         updateShizukuUi()
         updateBatteryOptUi()
+        updateNotifyAccessUi()
     }
 
     private fun loadSavedConfig() {
         binding.etDashboardIp.setText(prefs.dashboardIp)
         binding.etSsid.setText(prefs.ssid)
         binding.etPassphrase.setText(prefs.passphrase)
+        binding.swAutoPreConnect.isChecked = prefs.autoPreConnect
+        binding.swPreferWifiP2p.isChecked = prefs.preferWifiP2p
+        binding.swPushWechat.isChecked = prefs.pushWechatNotify
+        binding.swPushCall.isChecked = prefs.pushCallNotify
     }
 
     private fun setupClicks() {
@@ -142,8 +149,27 @@ class SettingsActivity : AppCompatActivity() {
             requestIgnoreBatteryOptimizations()
         }
 
+        binding.swAutoPreConnect.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoPreConnect = isChecked
+            if (isChecked) {
+                castService?.startBleAutoPreConnect()
+            } else {
+                castService?.stopBleAutoPreConnect()
+            }
+            castService?.appendExternalLog("BLE 感知自动预连 -> ${if (isChecked) "开启" else "关闭"}")
+        }
+
+        binding.swPreferWifiP2p.setOnCheckedChangeListener { _, isChecked ->
+            prefs.preferWifiP2p = isChecked
+            castService?.appendExternalLog("优先原生 Wi-Fi Direct 直连 -> ${if (isChecked) "开启" else "关闭"}")
+        }
+
         binding.btnRequestPerms.setOnClickListener {
             val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                perms += Manifest.permission.BLUETOOTH_SCAN
+                perms += Manifest.permission.BLUETOOTH_CONNECT
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 perms += Manifest.permission.NEARBY_WIFI_DEVICES
                 perms += Manifest.permission.POST_NOTIFICATIONS
@@ -155,6 +181,44 @@ class SettingsActivity : AppCompatActivity() {
             castService?.resetVirtualDisplay()
             castService?.launchAmapOnVirtualDisplay()
             Toast.makeText(this, "已重置虚拟屏并重新启动高德", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnProbeDashboard.setOnClickListener {
+            val ok = castService?.probeDashboardCapabilities() == true
+            val msg = if (ok) {
+                "已发送探测指令，结果将记录在下方日志与本地文件中"
+            } else {
+                "请先连接车机后再探测"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnNotifyAccess.setOnClickListener {
+            val opened = runCatching {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                true
+            }.getOrDefault(false)
+            if (!opened) {
+                Toast.makeText(this, "无法直接打开系统通知使用权页面，请到系统设置中开启", Toast.LENGTH_LONG).show()
+            } else {
+                castService?.appendExternalLog("已跳转系统「通知使用权」设置页")
+            }
+        }
+
+        binding.swPushWechat.setOnCheckedChangeListener { _, isChecked ->
+            prefs.pushWechatNotify = isChecked
+            castService?.appendExternalLog("微信消息推送开关 -> ${if (isChecked) "开启" else "关闭"}")
+        }
+
+        binding.swPushCall.setOnCheckedChangeListener { _, isChecked ->
+            prefs.pushCallNotify = isChecked
+            castService?.appendExternalLog("来电提醒推送开关 -> ${if (isChecked) "开启" else "关闭"}")
+        }
+
+        binding.btnTestNotify.setOnClickListener {
+            val ok = castService?.sendTestNotification() == true
+            val msg = if (ok) "已在投屏画面顶部弹出测试横幅（返回首页预览或看仪表）" else "请先启动导航预览或连接车机后再测试"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
 
         binding.btnCopyLogs.setOnClickListener {
@@ -197,6 +261,20 @@ class SettingsActivity : AppCompatActivity() {
         } else {
             binding.btnBatteryOpt.setText(R.string.action_battery_opt)
             binding.btnBatteryOpt.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        }
+    }
+
+    private fun updateNotifyAccessUi() {
+        if (DashboardNotificationListener.isNotificationAccessEnabled(this)) {
+            binding.tvNotifyAccessState.text = "已授权"
+            binding.tvNotifyAccessState.setTextColor(ContextCompat.getColor(this, R.color.status_green))
+            binding.btnNotifyAccess.setText(R.string.action_grant_notify_access_done)
+            binding.btnNotifyAccess.setTextColor(ContextCompat.getColor(this, R.color.status_green))
+        } else {
+            binding.tvNotifyAccessState.text = "未授权"
+            binding.tvNotifyAccessState.setTextColor(ContextCompat.getColor(this, R.color.status_amber))
+            binding.btnNotifyAccess.setText(R.string.action_grant_notify_access)
+            binding.btnNotifyAccess.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
         }
     }
 

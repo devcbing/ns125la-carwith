@@ -11,8 +11,8 @@ import android.view.Surface
 import rikka.shizuku.Shizuku
 
 /**
- * Creates a VirtualDisplay backed by the MediaCodec input Surface and launches Amap
- * directly onto that display ID via Shizuku / ActivityOptions.setLaunchDisplayId().
+ * Creates and dynamically resizes a VirtualDisplay backed by the MediaCodec input Surface,
+ * and launches Amap directly onto that display ID via Shizuku / ActivityOptions.
  */
 class VirtualDisplayManager(private val context: Context) {
 
@@ -37,15 +37,35 @@ class VirtualDisplayManager(private val context: Context) {
         )
         val id = displayId
         if (id > 0 && isShizukuReady()) {
-            forceLandscapeOnDisplay(id)
+            applyOrientationLockAsync(id)
         }
         return id
     }
 
-    private fun forceLandscapeOnDisplay(targetDisplayId: Int) {
-        runShizukuCmd(arrayOf("wm", "set-ignore-orientation-request", "-d", targetDisplayId.toString(), "true"))
-        runShizukuCmd(arrayOf("wm", "fixed-to-user-rotation", "-d", targetDisplayId.toString(), "enabled"))
-        runShizukuCmd(arrayOf("wm", "user-rotation", "-d", targetDisplayId.toString(), "lock", "0"))
+    /**
+     * Resizes the existing VirtualDisplay in-place and swaps its Surface without destroying
+     * the displayId, allowing Amap to smoothly switch between landscape and portrait layouts
+     * while preserving navigation/search state.
+     */
+    fun resizeOrCreateDisplay(width: Int, height: Int, dpi: Int = 160, surface: Surface): Int {
+        val existing = virtualDisplay
+        if (existing != null && displayId > 0) {
+            existing.setSurface(surface)
+            existing.resize(width, height, dpi)
+            if (isShizukuReady()) {
+                applyOrientationLockAsync(displayId)
+            }
+            return displayId
+        }
+        return createDisplay(width, height, dpi, surface)
+    }
+
+    private fun applyOrientationLockAsync(targetDisplayId: Int) {
+        Thread {
+            runShizukuCmd(arrayOf("wm", "set-ignore-orientation-request", "-d", targetDisplayId.toString(), "true"))
+            runShizukuCmd(arrayOf("wm", "fixed-to-user-rotation", "-d", targetDisplayId.toString(), "enabled"))
+            runShizukuCmd(arrayOf("wm", "user-rotation", "-d", targetDisplayId.toString(), "lock", "0"))
+        }.start()
     }
 
     fun injectTap(x: Float, y: Float) {
@@ -65,6 +85,12 @@ class VirtualDisplayManager(private val context: Context) {
                 durationMs.toString()
             )
         )
+    }
+
+    fun injectBackKey() {
+        val id = displayId
+        if (id <= 0 || !isShizukuReady()) return
+        runShizukuCmd(arrayOf("input", "-d", id.toString(), "keyevent", "4"))
     }
 
     private fun runShizukuCmd(cmd: Array<String>): Boolean {
@@ -90,9 +116,16 @@ class VirtualDisplayManager(private val context: Context) {
         }
     }
 
-    fun requestShizukuPermission(requestCode: Int = 1001) {
-        if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-            Shizuku.requestPermission(requestCode)
+    fun requestShizukuPermission(requestCode: Int = 1001): Boolean {
+        return try {
+            if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                Shizuku.requestPermission(requestCode)
+                true
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -138,22 +171,22 @@ class VirtualDisplayManager(private val context: Context) {
             "--activity-multiple-task",
             "-n", component
         )
-        return try {
-            val method = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java
-            ).apply { isAccessible = true }
-            val proc = method.invoke(null, cmd, null, null) as Process
-            proc.waitFor() == 0
-        } catch (_: Throwable) {
-            false
-        }
+        return runShizukuCmd(cmd)
     }
 
     fun release() {
-        runCatching { virtualDisplay?.release() }
+        val vd = virtualDisplay ?: return
+        val id = vd.display?.displayId ?: -1
         virtualDisplay = null
+        if (id > 0 && isShizukuReady()) {
+            Thread {
+                // Stop Amap before releasing the VirtualDisplay so Android does not
+                // reparent its task back onto the phone's main display.
+                runShizukuCmd(arrayOf("am", "force-stop", "com.autonavi.minimap"))
+                runCatching { vd.release() }
+            }.start()
+        } else {
+            runCatching { vd.release() }
+        }
     }
 }

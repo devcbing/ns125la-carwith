@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fresh Light Day-Ride Palette -->
+    <color name="bg_canvas">#F3F7FB</color>
+    <color name="bg_surface">#FFFFFF</color>
+    <color name="bg_surface_elevated">#EDF4FA</color>
+    <color name="bg_terminal">#F7FAFD</color>
+
+    <!-- Borders & Dividers -->
+    <color name="stroke_subtle">#E1EAF3</color>
+    <color name="stroke_accent">#BCE3F7</color>
+
+    <!-- Brand & Accents -->
+    <color name="accent_cyan">#1CA3EC</color>
+    <color name="accent_cyan_dark">#0284C7</color>
+    <color name="accent_cyan_soft">#E6F5FE</color>
+    <color name="brand_red">#F05A5A</color>
+    <color name="brand_red_soft">#FEECEC</color>
+    <color name="status_green">#10B981</color>
+    <color name="status_green_soft">#E7F9F2</color>
+    <color name="status_amber">#F59E0B</color>
+    <color name="status_amber_soft">#FEF5E5</color>
+
+    <!-- Typography -->
+    <color name="text_primary">#1E293B</color>
+    <color name="text_secondary">#64748B</color>
+    <color name="text_muted">#94A3B8</color>
+    <color name="text_terminal">#1E3A5F</color>
+
+    <color name="white">#FFFFFF</color>
+    <color name="black">#000000</color>
+</resources>

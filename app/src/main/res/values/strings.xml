@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NS125LA CarWith</string>
+    <string name="app_subtitle">仪表无线投屏</string>
+
+    <string name="status_idle">待命中</string>
+    <string name="status_connecting">连接中…</string>
+    <string name="status_ready">已就绪</string>
+    <string name="status_streaming">投屏中</string>
+
+    <string name="action_start_cast">开始投屏</string>
+    <string name="action_stop_cast">停止投屏</string>
+    <string name="action_launch_amap">启动高德</string>
+    <string name="action_switch_portrait">切竖屏操作</string>
+    <string name="action_switch_landscape">切横屏投屏</string>
+    <string name="action_virtual_back">返回</string>
+
+    <string name="preview_title">导航预览</string>
+    <string name="preview_placeholder_title">准备出发</string>
+    <string name="preview_placeholder_desc">点击下方「开始投屏」或「启动高德」即可在此触控操作</string>
+
+    <string name="settings_title">设置与调试</string>
+    <string name="settings_section_connection">车机连接配置</string>
+    <string name="settings_section_debug">权限与调试工具</string>
+    <string name="settings_section_logs">实时运行日志</string>
+    <string name="hint_dashboard_ip">仪表 IP（默认 192.168.13.1）</string>
+    <string name="hint_ssid">车机热点 SSID</string>
+    <string name="hint_passphrase">热点密码</string>
+    <string name="action_save_config">保存配置</string>
+    <string name="action_check_shizuku">检查 / 授权 Shizuku</string>
+    <string name="action_request_perms">重新申请系统权限</string>
+    <string name="action_reset_display">重置虚拟屏</string>
+    <string name="action_copy_logs">复制</string>
+    <string name="action_clear_logs">清空</string>
+</resources>

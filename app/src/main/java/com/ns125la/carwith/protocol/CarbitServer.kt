@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit
 class CarbitServer(
     private val scope: CoroutineScope,
     private val onNegotiatedSize: (width: Int, height: Int, fps: Int, bitRate: Int) -> Unit,
+    private val onStreamingChanged: (Boolean) -> Unit = {},
     private val onLog: (String) -> Unit
 ) {
     private val frameQueue = LinkedBlockingQueue<Pair<ByteArray, Long>>(8)
@@ -44,6 +45,10 @@ class CarbitServer(
             frameQueue.poll()
             frameQueue.offer(nalBytes to timestampMs)
         }
+    }
+
+    fun clearFrameQueue() {
+        frameQueue.clear()
     }
 
     fun start(
@@ -70,7 +75,9 @@ class CarbitServer(
     }
 
     fun stop() {
+        val wasStreaming = isStreaming
         isStreaming = false
+        if (wasStreaming) onStreamingChanged(false)
         jobs.forEach { it.cancel() }
         jobs.clear()
         runCatching { pxcServer?.close() }
@@ -155,6 +162,7 @@ class CarbitServer(
                     CmdBaseHead.CMD_R2A_MIRROR_STOP -> {
                         onLog("PXC: MIRROR_STOP")
                         isStreaming = false
+                        onStreamingChanged(false)
                     }
                     CmdBaseHead.CMD_R2A_RVINFO -> {
                         onLog("PXC: RVINFO")
@@ -229,6 +237,7 @@ class CarbitServer(
                     RvProtocol.REQ_RV_DATA_START -> {
                         onLog("RV DataStart received -> streaming active")
                         isStreaming = true
+                        onStreamingChanged(true)
                         output.write(RvProtocol.buildCtrlPacket(RvProtocol.RLY_RV_DATA_START, req.cmdToken))
                         output.flush()
                     }

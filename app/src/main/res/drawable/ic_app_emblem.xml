@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Rounded fresh sky badge -->
+    <path android:pathData="M24,6 L84,6 C94,6 102,14 102,24 L102,84 C102,94 94,102 84,102 L24,102 C14,102 6,94 6,84 L6,24 C6,14 14,6 24,6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="12"
+                android:startY="10"
+                android:endX="96"
+                android:endY="98"
+                android:type="linear">
+                <item android:color="#D6F0FF" android:offset="0.0" />
+                <item android:color="#F4FAFF" android:offset="0.65" />
+                <item android:color="#FFF7EE" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <path
+        android:pathData="M24,6 L84,6 C94,6 102,14 102,24 L102,84 C102,94 94,102 84,102 L24,102 C14,102 6,94 6,84 L6,24 C6,14 14,6 24,6 Z"
+        android:strokeWidth="2.2"
+        android:strokeColor="#CBE6F7" />
+
+    <!-- Soft ground shadow -->
+    <path
+        android:pathData="M26,80 L82,80"
+        android:strokeWidth="3.2"
+        android:strokeColor="#2A1E3A5F"
+        android:strokeLineCap="round" />
+
+    <!-- Rear Wheel -->
+    <path
+        android:pathData="M36,70m-9,0a9,9 0,1 1,18 0a9,9 0,1 1,-18 0"
+        android:fillColor="#2A3E59"
+        android:strokeWidth="2.4"
+        android:strokeColor="#1E3A5F" />
+    <path
+        android:pathData="M36,70m-4.5,0a4.5,4.5 0,1 1,9 0a4.5,4.5 0,1 1,-9 0"
+        android:fillColor="#FFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeColor="#1E3A5F" />
+
+    <!-- Front Wheel -->
+    <path
+        android:pathData="M73,70m-9,0a9,9 0,1 1,18 0a9,9 0,1 1,-18 0"
+        android:fillColor="#2A3E59"
+        android:strokeWidth="2.4"
+        android:strokeColor="#1E3A5F" />
+    <path
+        android:pathData="M73,70m-4.5,0a4.5,4.5 0,1 1,9 0a4.5,4.5 0,1 1,-9 0"
+        android:fillColor="#FFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeColor="#1E3A5F" />
+
+    <!-- Mirror -->
+    <path
+        android:pathData="M65,36 L62,29.5"
+        android:strokeWidth="2.2"
+        android:strokeColor="#1E3A5F"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M61,28m-3.6,0a3.6,3.6 0,1 1,7.2 0a3.6,3.6 0,1 1,-7.2 0"
+        android:fillColor="#E0F4FF"
+        android:strokeWidth="2.2"
+        android:strokeColor="#1E3A5F" />
+
+    <!-- Front Fork -->
+    <path
+        android:pathData="M69,58 L73,70"
+        android:strokeWidth="2.6"
+        android:strokeColor="#1E3A5F"
+        android:strokeLineCap="round" />
+
+    <!-- Scooter Body -->
+    <path
+        android:pathData="M28,51 C26.5,56.5 28.5,63.5 33,65.5 L45,65.5 C46.5,65.5 48,66.5 49,68 L62.5,68 C64.5,68 66.5,66 67.5,62.5 L72.5,45.5 C73.5,42.5 71.5,40 68,40 L64.5,40 L62.5,57.5 C62,60.5 60,62 57,62 L51.5,62 C50.5,56.5 48.5,52.5 45,51 Z"
+        android:fillColor="#FFFDF9"
+        android:strokeWidth="2.5"
+        android:strokeColor="#1E3A5F"
+        android:strokeLineJoin="round" />
+
+    <!-- Coral Red Panel -->
+    <path
+        android:pathData="M30,54 C33,52.5 42,52.5 46.5,55.5 C47.5,58 46.5,61 44,62 L32.5,62 C29.5,60.5 29,57 30,54 Z"
+        android:fillColor="#F26B6B"
+        android:strokeWidth="1.8"
+        android:strokeColor="#1E3A5F"
+        android:strokeLineJoin="round" />
+
+    <!-- Caramel Seat -->
+    <path
+        android:pathData="M29.5,50.5 C29.5,46.8 33,45 38,45 L48,45 C51.2,45 52.8,47.2 52.2,50.5 Z"
+        android:fillColor="#D98A5F"
+        android:strokeWidth="2.4"
+        android:strokeColor="#1E3A5F"
+        android:strokeLineJoin="round" />
+
+    <!-- Headlight -->
+    <path
+        android:pathData="M74.5,38.5m-4.2,0a4.2,4.2 0,1 1,8.4 0a4.2,4.2 0,1 1,-8.4 0"
+        android:fillColor="#FFF0A8"
+        android:strokeWidth="2.3"
+        android:strokeColor="#1E3A5F" />
+
+    <!-- Front Fender -->
+    <path
+        android:pathData="M65,63 C68,57.5 76.5,57 81,62 C78,63.5 73.5,63 69,63.8 Z"
+        android:fillColor="#F26B6B"
+        android:strokeWidth="2.1"
+        android:strokeColor="#1E3A5F"
+        android:strokeLineJoin="round" />
+</vector>

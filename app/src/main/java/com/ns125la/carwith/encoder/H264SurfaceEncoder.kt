@@ -4,6 +4,10 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Bundle
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -16,7 +20,7 @@ class H264SurfaceEncoder(
     private val height: Int,
     private val fps: Int = 30,
     private val bitRate: Int = 3_000_000,
-    private val onEncodedFrame: (ByteArray, Long) -> Unit
+    private val onEncodedFrame: (data: ByteArray, timestampMs: Long, isKeyFrame: Boolean) -> Unit
 ) {
     private var codec: MediaCodec? = null
     private val running = AtomicBoolean(false)
@@ -29,7 +33,27 @@ class H264SurfaceEncoder(
     fun start() {
         if (running.getAndSet(true)) return
 
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val primaryFormat = buildFormat(includeAdvanced = true)
+        try {
+            enc.configure(primaryFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Primary MediaCodec format rejected, falling back to basic format", t)
+            enc.reset()
+            enc.configure(buildFormat(includeAdvanced = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
+        inputSurface = enc.createInputSurface()
+        enc.start()
+        codec = enc
+
+        workerThread = Thread(::drainLoop, "H264EncoderDrain").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+    }
+
+    private fun buildFormat(includeAdvanced: Boolean): MediaFormat {
+        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
@@ -37,27 +61,44 @@ class H264SurfaceEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_AFTER_US)
+            if (includeAdvanced) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
             }
         }
+    }
 
-        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        inputSurface = enc.createInputSurface()
-        enc.start()
-        codec = enc
-
-        workerThread = Thread(::drainLoop, "H264EncoderDrain").apply { start() }
+    /**
+     * Forces the hardware encoder to emit an IDR sync frame on the next input frame.
+     */
+    fun requestSyncFrame() {
+        val enc = codec ?: return
+        if (!running.get()) return
+        runCatching {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            enc.setParameters(params)
+        }
     }
 
     private fun drainLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         val info = MediaCodec.BufferInfo()
         val enc = codec ?: return
         while (running.get()) {
             val outIdx = try {
-                enc.dequeueOutputBuffer(info, 20_000)
+                enc.dequeueOutputBuffer(info, 15_000)
             } catch (_: Throwable) {
                 break
             }
@@ -71,12 +112,13 @@ class H264SurfaceEncoder(
 
                     val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                     val isKeyFrame = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                    val tsMs = SystemClock.elapsedRealtime()
                     if (isConfig) {
                         csd0 = data
                     } else if (isKeyFrame && csd0 != null) {
-                        onEncodedFrame(csd0!! + data, System.currentTimeMillis())
+                        onEncodedFrame(csd0!! + data, tsMs, true)
                     } else {
-                        onEncodedFrame(data, System.currentTimeMillis())
+                        onEncodedFrame(data, tsMs, isKeyFrame)
                     }
                 }
                 enc.releaseOutputBuffer(outIdx, false)
@@ -93,5 +135,10 @@ class H264SurfaceEncoder(
         codec = null
         runCatching { inputSurface?.release() }
         inputSurface = null
+    }
+
+    companion object {
+        private const val TAG = "H264SurfaceEncoder"
+        private const val REPEAT_PREVIOUS_FRAME_AFTER_US = 100_000L
     }
 }

@@ -50,6 +50,11 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     private val stMatrix = FloatArray(16)
     private var hasFrame = false
 
+    @Volatile
+    private var minEncoderFrameIntervalNs: Long = 1_000_000_000L / 30L
+    private var lastEncoderDrawNs: Long = 0L
+    private var lastEncoderPtsNs: Long = 0L
+
     private var surfaceTexture: SurfaceTexture? = null
     var inputSurface: Surface? = null
         private set
@@ -81,6 +86,32 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         if (released.get()) return
         runSyncOnGlThread {
             surfaceTexture?.setDefaultBufferSize(width, height)
+        }
+    }
+
+    fun setTargetEncoderFps(fps: Int) {
+        val clamped = fps.coerceIn(10, 60)
+        minEncoderFrameIntervalNs = 1_000_000_000L / clamped
+    }
+
+    /**
+     * Immediately redraws the latest frame to the encoder EGLSurface so a newly
+     * requested sync/IDR frame is emitted without waiting for UI motion.
+     */
+    fun requestRedrawToEncoder() {
+        if (released.get()) return
+        glHandler.post {
+            if (released.get() || !hasFrame || encoderEglSurface == EGL14.EGL_NO_SURFACE) return@post
+            val nowNs = System.nanoTime()
+            val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
+            if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+                lastEncoderDrawNs = nowNs
+                lastEncoderPtsNs = ptsNs
+            } else {
+                destroySurface(encoderEglSurface)
+                encoderEglSurface = EGL14.EGL_NO_SURFACE
+            }
+            makePbufferCurrent()
         }
     }
 
@@ -242,9 +273,18 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
             }
         }
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-            if (!drawToSurface(encoderEglSurface, presentationTimeNs = ts)) {
-                destroySurface(encoderEglSurface)
-                encoderEglSurface = EGL14.EGL_NO_SURFACE
+            val nowNs = System.nanoTime()
+            val elapsedNs = nowNs - lastEncoderDrawNs
+            // Allow 2ms jitter tolerance so 30fps content isn't accidentally skipped
+            if (lastEncoderDrawNs == 0L || elapsedNs >= minEncoderFrameIntervalNs - 2_000_000L) {
+                val ptsNs = maxOf(if (ts > 0L) ts else nowNs, lastEncoderPtsNs + 1_000_000L)
+                if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+                    lastEncoderDrawNs = nowNs
+                    lastEncoderPtsNs = ptsNs
+                } else {
+                    destroySurface(encoderEglSurface)
+                    encoderEglSurface = EGL14.EGL_NO_SURFACE
+                }
             }
         }
         makePbufferCurrent()

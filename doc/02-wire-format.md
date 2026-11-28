@@ -88,10 +88,18 @@
 
 ## 4. 10920 视频流帧格式（`replyMediaCodecStreamData`）
 
-仪表在 `10920` 端口发送 `0x0072` (`REQ_RV_DATA_NEXT`) 请求下一帧：
-- **有可用 H.264 帧（标准模式 `isMovieMode == false`）**：
-  1. `4 字节 uint32 LE`：`frameData.size + 8`
-  2. `frameData.size 字节`：H.264 Annex-B 数据（首个关键帧前会拼接 SPS/PPS `firstBufferNeedSend`）
-  3. `8 字节 uint64 LE`：帧时间戳（`getFrameTimestampBytes()`）
-- **暂无新帧**：
-  - 发送 `4 字节`：`00 00 00 00`（`Protocol.INT_ZERO`）
+通过 `10921` 端口的 `0x0060 (REQ_CONFIG_CAPTURE_EXTEND)` 协商 `supportFunction`，令 `isMovieMode = (supportFunction & 1) == 1`：
+
+- **MovieMode（`isMovieMode == true`，信用窗口双线程推流）**：
+  - 仪表发送 `0x0072` (`REQ_RV_DATA_NEXT`)，扩展载荷 `extData[1]` 为 `ackFrames`（信用帧数）。
+  - 手机侧连续推送最多 `ackFrames` 帧，每帧格式为：
+    1. `4 字节 uint32 LE`：`frameData.size + 8`
+    2. `frameData.size 字节`：H.264 Annex-B 数据（首个 IDR 关键帧前拼接 SPS/PPS）
+    3. `8 字节 uint64 LE`：`SystemClock.elapsedRealtime()`（开机单调毫秒时间戳）
+- **NormalMode（`isMovieMode == false`，单帧拉流/纯帧格式）**：
+  - 仪表发送 `0x0072` 请求下一帧：
+    - **有可用 H.264 帧**：
+      1. `4 字节 uint32 LE`：`frameData.size`（**不含 `+8`**）
+      2. `frameData.size 字节`：纯 H.264 Annex-B 数据（**无尾部 8 字节时间戳**）
+    - **暂无新帧**：
+      - 发送 `4 字节`：`00 00 00 00`（`Protocol.INT_ZERO`）

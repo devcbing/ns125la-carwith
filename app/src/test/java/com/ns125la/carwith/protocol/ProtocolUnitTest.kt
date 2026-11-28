@@ -55,10 +55,26 @@ class ProtocolUnitTest {
     @Test
     fun packH264Frame_prependsLengthPlus8AndAppendsTimestamp() {
         val fakeNal = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65)
-        val packed = RvProtocol.packH264Frame(fakeNal, 0x0102030405060708L)
+        val packed = RvProtocol.packH264Frame(fakeNal, 0x0102030405060708L, includeTimestamp = true)
         assertEquals(4 + fakeNal.size + 8, packed.size)
         // length = 5 + 8 = 13 (0x0D)
         assertArrayEquals(byteArrayOf(0x0D, 0x00, 0x00, 0x00), packed.copyOfRange(0, 4))
+    }
+
+    @Test
+    fun packH264Frame_normalModeOmitsTimestamp() {
+        val fakeNal = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65)
+        val packed = RvProtocol.packH264Frame(fakeNal, 123456L, includeTimestamp = false)
+        assertEquals(4 + fakeNal.size, packed.size)
+        assertArrayEquals(byteArrayOf(0x05, 0x00, 0x00, 0x00), packed.copyOfRange(0, 4))
+        assertArrayEquals(fakeNal, packed.copyOfRange(4, packed.size))
+    }
+
+    @Test
+    fun parseAckFrames_readsSecondByteOfExtData() {
+        assertEquals(0, RvProtocol.parseAckFrames(ByteArray(0)))
+        assertEquals(0, RvProtocol.parseAckFrames(byteArrayOf(0x01)))
+        assertEquals(5, RvProtocol.parseAckFrames(byteArrayOf(0x00, 0x05)))
     }
 
     @Test

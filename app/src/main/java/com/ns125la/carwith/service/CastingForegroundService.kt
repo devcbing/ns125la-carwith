@@ -57,7 +57,8 @@ class CastingForegroundService : Service() {
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private var persistentLogger: PersistentLogger? = null
 
     private val logListeners = mutableSetOf<(String) -> Unit>()
     var stateListener: ((CastState) -> Unit)? = null
@@ -87,10 +88,18 @@ class CastingForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        persistentLogger = PersistentLogger(this).also { logger ->
+            val recent = logger.readRecentLines(MAX_LOG_LINES)
+            synchronized(logLock) {
+                logBuffer.clear()
+                recent.forEach { logBuffer.addLast(it) }
+            }
+        }
         p2pManager = P2pConnectionManager(this, ::emitLog)
         displayManager = VirtualDisplayManager(this)
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("待命中 · 准备连接 NS125LA"))
+        emitLog("--- 服务启动 (日志目录: ${getLogDirectoryPath()}) ---")
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -117,6 +126,11 @@ class CastingForegroundService : Service() {
         synchronized(logLock) {
             logBuffer.clear()
         }
+        persistentLogger?.clearTodayLog()
+    }
+
+    fun getLogDirectoryPath(): String {
+        return persistentLogger?.logDirectoryPath ?: ""
     }
 
     fun appendExternalLog(msg: String) {
@@ -224,6 +238,9 @@ class CastingForegroundService : Service() {
                     }
                 }
             },
+            onRequestKeyFrame = {
+                requestImmediateKeyFrame()
+            },
             onLog = ::emitLog
         ).apply {
             start(localAddr, dashboardIp, p2pNet)
@@ -297,15 +314,16 @@ class CastingForegroundService : Service() {
             it.setPreviewSurface(previewSurface)
         }
         scaler.updateInputSize(width, height)
+        scaler.setTargetEncoderFps(fps)
         val scalerInputSurface = scaler.inputSurface ?: return
 
         val oldEncoder = encoder
         if (!isPortraitMode) {
             val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
             val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
-            val enc = H264SurfaceEncoder(encW, encH, fps, bitRate) { nal, ts ->
+            val enc = H264SurfaceEncoder(encW, encH, fps, bitRate) { nal, ts, isKeyFrame ->
                 if (!isPortraitMode) {
-                    server?.enqueueH264Frame(nal, ts)
+                    server?.enqueueH264Frame(nal, ts, isKeyFrame)
                 }
             }
             enc.start()
@@ -313,6 +331,7 @@ class CastingForegroundService : Service() {
             if (encSurface != null) {
                 scaler.setEncoderSurface(encSurface)
                 encoder = enc
+                server?.prepareForKeyFrame()
             } else {
                 enc.stop()
                 scaler.setEncoderSurface(null)
@@ -424,6 +443,11 @@ class CastingForegroundService : Service() {
         }
     }
 
+    private fun requestImmediateKeyFrame() {
+        encoder?.requestSyncFrame()
+        surfaceScaler?.requestRedrawToEncoder()
+    }
+
     private fun emitLog(msg: String) {
         val entry = "[${timeFormat.format(Date())}] $msg"
         val snapshotListeners: List<(String) -> Unit>
@@ -434,6 +458,7 @@ class CastingForegroundService : Service() {
             logBuffer.addLast(entry)
             snapshotListeners = logListeners.toList()
         }
+        persistentLogger?.appendLine(entry)
         snapshotListeners.forEach { it.invoke(entry) }
     }
 
@@ -476,6 +501,8 @@ class CastingForegroundService : Service() {
 
     override fun onDestroy() {
         stopCasting(releaseDisplay = true, blocking = true)
+        persistentLogger?.close()
+        persistentLogger = null
         serviceScope.cancel()
         super.onDestroy()
     }

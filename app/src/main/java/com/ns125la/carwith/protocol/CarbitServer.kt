@@ -2,6 +2,8 @@ package com.ns125la.carwith.protocol
 
 import android.net.Network
 import android.os.Build
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +18,8 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Implements the EasyConnection/Carbit server stack:
@@ -27,9 +31,17 @@ class CarbitServer(
     private val onNegotiatedSize: (width: Int, height: Int, fps: Int, bitRate: Int) -> Unit,
     private val onPeerConnected: () -> Unit = {},
     private val onStreamingChanged: (Boolean) -> Unit = {},
+    private val onRequestKeyFrame: () -> Unit = {},
     private val onLog: (String) -> Unit
 ) {
-    private val frameQueue = LinkedBlockingQueue<Pair<ByteArray, Long>>(8)
+    private data class EncodedFrame(
+        val data: ByteArray,
+        val timestampMs: Long,
+        val isKeyFrame: Boolean
+    )
+
+    private val frameQueue = LinkedBlockingQueue<EncodedFrame>(MAX_QUEUE_FRAMES)
+    private val activeDataSockets = mutableSetOf<Socket>()
 
     private var pxcServer: ServerSocket? = null
     private var rvCtrlServer: ServerSocket? = null
@@ -40,16 +52,54 @@ class CarbitServer(
     var isStreaming = false
         private set
 
-    fun enqueueH264Frame(nalBytes: ByteArray, timestampMs: Long) {
+    @Volatile
+    private var isMovieMode = false
+
+    @Volatile
+    private var awaitingKeyFrame = true
+
+    private val overflowDropCount = AtomicInteger(0)
+
+    @Volatile
+    private var lastDropLogMs = 0L
+
+    fun enqueueH264Frame(nalBytes: ByteArray, timestampMs: Long, isKeyFrame: Boolean) {
         if (!isStreaming) return
-        if (!frameQueue.offer(nalBytes to timestampMs)) {
-            frameQueue.poll()
-            frameQueue.offer(nalBytes to timestampMs)
+
+        if (awaitingKeyFrame) {
+            if (!isKeyFrame) return
+            awaitingKeyFrame = false
         }
+
+        val frame = EncodedFrame(nalBytes, timestampMs, isKeyFrame)
+        if (!frameQueue.offer(frame)) {
+            val drops = overflowDropCount.incrementAndGet()
+            frameQueue.clear()
+            if (isKeyFrame) {
+                // New frame is already an IDR keyframe; safe to restart reference chain immediately.
+                frameQueue.offer(frame)
+            } else {
+                // Dropping P-frames breaks H.264 reference chain -> drop until next IDR and request one now.
+                awaitingKeyFrame = true
+                onRequestKeyFrame()
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastDropLogMs >= 3000L) {
+                lastDropLogMs = now
+                onLog("帧队列溢出丢帧 (累计=$drops)，已触发 IDR 关键帧恢复防花屏")
+            }
+        }
+    }
+
+    fun prepareForKeyFrame() {
+        frameQueue.clear()
+        awaitingKeyFrame = true
+        onRequestKeyFrame()
     }
 
     fun clearFrameQueue() {
         frameQueue.clear()
+        awaitingKeyFrame = true
     }
 
     fun start(
@@ -78,9 +128,15 @@ class CarbitServer(
     fun stop() {
         val wasStreaming = isStreaming
         isStreaming = false
+        isMovieMode = false
+        awaitingKeyFrame = true
         if (wasStreaming) onStreamingChanged(false)
         jobs.forEach { it.cancel() }
         jobs.clear()
+        synchronized(activeDataSockets) {
+            activeDataSockets.forEach { runCatching { it.close() } }
+            activeDataSockets.clear()
+        }
         runCatching { pxcServer?.close() }
         runCatching { rvCtrlServer?.close() }
         runCatching { rvDataServer?.close() }
@@ -221,7 +277,11 @@ class CarbitServer(
                         height = if (cfg.realDeviceHeight > 0) cfg.realDeviceHeight.toInt() else 480
                         fps = if (cfg.wantFps in 10..60) cfg.wantFps else 30
                         bitRate = if (cfg.bitRate > 100_000) cfg.bitRate else 3_000_000
-                        onLog("RV ConfigCapture: ${width}x${height} @${fps}fps br=$bitRate")
+                        isMovieMode = false
+                        onLog(
+                            "RV ConfigCapture: ${width}x${height} @${fps}fps " +
+                                "(rawWantFps=${cfg.wantFps}, br=$bitRate, extProto=${cfg.supportExtendProtocol})"
+                        )
                         onNegotiatedSize(width, height, fps, bitRate)
 
                         val rly = RvProtocol.RlyConfigCapture(
@@ -234,13 +294,29 @@ class CarbitServer(
                         output.flush()
                     }
                     RvProtocol.REQ_CONFIG_CAPTURE_EXTEND -> {
-                        val rlyJson = """{"state":0}""".toByteArray(StandardCharsets.UTF_8)
+                        val reqStr = String(payload, StandardCharsets.UTF_8)
+                        val reqJson = runCatching { JSONObject(reqStr) }.getOrNull()
+                        val supportFunc = reqJson?.optInt("supportFunction", 0) ?: 0
+                        isMovieMode = (supportFunc and 1) == 1
+                        val replyObj = JSONObject().apply {
+                            put("state", 0)
+                            put("supportFunction", supportFunc)
+                            if (reqJson?.has("viewAreaConfig") == true) {
+                                put("viewAreaConfig", JSONObject().put("state", 0))
+                            }
+                        }
+                        onLog("RV ConfigExtend: supportFunction=$supportFunc, movieMode=$isMovieMode, req=${reqStr.take(160)}")
+                        val rlyJson = replyObj.toString().toByteArray(StandardCharsets.UTF_8)
                         output.write(RvProtocol.buildCtrlPacket(RvProtocol.RLY_CONFIG_CAPTURE_EXTEND, req.cmdToken, rlyJson))
                         output.flush()
                     }
                     RvProtocol.REQ_RV_DATA_START -> {
-                        onLog("RV DataStart received -> streaming active")
+                        onLog("RV DataStart received -> streaming active (movieMode=$isMovieMode)")
+                        overflowDropCount.set(0)
+                        frameQueue.clear()
+                        awaitingKeyFrame = true
                         isStreaming = true
+                        onRequestKeyFrame()
                         onStreamingChanged(true)
                         output.write(RvProtocol.buildCtrlPacket(RvProtocol.RLY_RV_DATA_START, req.cmdToken))
                         output.flush()
@@ -257,36 +333,131 @@ class CarbitServer(
     private fun CoroutineScope.acceptRvDataLoop() {
         while (isActive) {
             val client = runCatching { rvDataServer?.accept() }.getOrNull() ?: break
-            launch(Dispatchers.IO) { handleRvDataClient(client) }
+            Thread({ handleRvDataClient(client) }, "RV-Data").apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
         }
     }
 
     private fun handleRvDataClient(sock: Socket) {
-        onLog("RV Data connected: ${sock.inetAddress.hostAddress}")
+        runCatching { Process.setThreadPriority(-2) }
+        synchronized(activeDataSockets) { activeDataSockets.add(sock) }
+        val movieMode = isMovieMode
+        onLog("RV Data connected: ${sock.inetAddress.hostAddress} (movieMode=$movieMode)")
         try {
             sock.tcpNoDelay = true
             sock.soTimeout = 9000
-            val input = sock.getInputStream()
-            val output = sock.getOutputStream()
-            while (true) {
-                val req = RvProtocol.ReqBase.readFrom(input)
-                if (req.cmdLength > 0) {
-                    RvProtocol.readFully(input, req.cmdLength.toInt() and 0xFFFF)
-                }
-                if (req.cmdType == RvProtocol.REQ_RV_DATA_NEXT) {
-                    val frame = frameQueue.poll(35, TimeUnit.MILLISECONDS)
-                    if (frame != null) {
-                        output.write(RvProtocol.packH264Frame(frame.first, frame.second))
-                    } else {
-                        output.write(RvProtocol.INT_ZERO)
-                    }
-                    output.flush()
-                }
+            if (movieMode) {
+                runRvDataMovieMode(sock)
+            } else {
+                runRvDataNormalMode(sock)
             }
         } catch (e: Exception) {
             onLog("RV Data closed: ${e.message}")
         } finally {
+            synchronized(activeDataSockets) { activeDataSockets.remove(sock) }
             runCatching { sock.close() }
+        }
+    }
+
+    /**
+     * NormalMode (supportFunction bit0 == 0):
+     * Dashboard pulls each frame with 0x0072; server replies 4B LE size + pure H.264 (or INT_ZERO).
+     */
+    private fun runRvDataNormalMode(sock: Socket) {
+        val input = sock.getInputStream()
+        val output = sock.getOutputStream()
+        while (true) {
+            val req = RvProtocol.ReqBase.readFrom(input)
+            if (req.cmdLength > 0) {
+                RvProtocol.readFully(input, req.cmdLength.toInt() and 0xFFFF)
+            }
+            if (req.cmdType == RvProtocol.REQ_RV_DATA_NEXT) {
+                val frame = frameQueue.poll(FRAME_POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                if (frame != null) {
+                    output.write(
+                        RvProtocol.packH264Frame(
+                            h264Bytes = frame.data,
+                            timestampMs = frame.timestampMs,
+                            includeTimestamp = false
+                        )
+                    )
+                } else {
+                    output.write(RvProtocol.INT_ZERO)
+                }
+                output.flush()
+            }
+        }
+    }
+
+    /**
+     * MovieMode (supportFunction bit0 == 1):
+     * Matches OEM dual-thread credit-window streaming:
+     *  - Reader thread receives 0x0072 with extData(1) = ackFrames credit and wakes sender.
+     *  - Sender thread continuously pushes (4B LE (size+8)) + H.264 + (8B LE elapsedRealtime)
+     *    while credit > 0, eliminating per-frame RTT latency.
+     */
+    private fun runRvDataMovieMode(sock: Socket) {
+        val input = sock.getInputStream()
+        val output = sock.getOutputStream()
+        val running = AtomicBoolean(true)
+        val ackCredit = AtomicInteger(0)
+        val creditLock = Object()
+
+        val senderThread = Thread({
+            runCatching { Process.setThreadPriority(-2) }
+            try {
+                while (running.get() && !sock.isClosed) {
+                    if (ackCredit.get() <= 0) {
+                        synchronized(creditLock) {
+                            if (ackCredit.get() <= 0 && running.get()) {
+                                creditLock.wait(150)
+                            }
+                        }
+                        continue
+                    }
+                    val frame = frameQueue.poll(FRAME_POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS) ?: continue
+                    output.write(
+                        RvProtocol.packH264Frame(
+                            h264Bytes = frame.data,
+                            timestampMs = frame.timestampMs,
+                            includeTimestamp = true
+                        )
+                    )
+                    output.flush()
+                    ackCredit.decrementAndGet()
+                }
+            } catch (e: Exception) {
+                if (running.get()) {
+                    onLog("RV Data movie sender closed: ${e.message}")
+                    runCatching { sock.close() }
+                }
+            }
+        }, "RV-Data-Sender").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+
+        try {
+            while (running.get() && !sock.isClosed) {
+                val req = RvProtocol.ReqBase.readFrom(input)
+                val extData = if (req.cmdLength > 0) {
+                    RvProtocol.readFully(input, req.cmdLength.toInt() and 0xFFFF)
+                } else {
+                    ByteArray(0)
+                }
+                if (req.cmdType == RvProtocol.REQ_RV_DATA_NEXT) {
+                    val parsedAck = RvProtocol.parseAckFrames(extData)
+                    // Fallback to 1 credit if dashboard sends 0x0072 without extData ack count
+                    ackCredit.set(if (parsedAck > 0) parsedAck else 1)
+                    synchronized(creditLock) { creditLock.notifyAll() }
+                }
+            }
+        } finally {
+            running.set(false)
+            synchronized(creditLock) { creditLock.notifyAll() }
+            runCatching { senderThread.join(300) }
         }
     }
 
@@ -330,5 +501,7 @@ class CarbitServer(
 
     companion object {
         private const val TAG = "CarbitServer"
+        private const val MAX_QUEUE_FRAMES = 3
+        private const val FRAME_POLL_TIMEOUT_MS = 15L
     }
 }

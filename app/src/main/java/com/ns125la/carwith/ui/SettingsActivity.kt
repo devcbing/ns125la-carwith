@@ -64,6 +64,12 @@ class SettingsActivity : AppCompatActivity() {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as CastingForegroundService.LocalBinder
             castService = binder.getService().apply {
+                val logDir = getLogDirectoryPath()
+                binding.tvLogPath.text = if (logDir.isNotEmpty()) {
+                    "本地持久化目录：$logDir"
+                } else {
+                    "本地持久化日志已启用"
+                }
                 binding.tvLog.text = getLogSnapshot().let {
                     if (it.isEmpty()) "暂无日志" else "$it\n"
                 }

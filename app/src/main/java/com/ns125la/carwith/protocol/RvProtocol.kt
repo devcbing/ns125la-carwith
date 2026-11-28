@@ -128,16 +128,37 @@ object RvProtocol {
     }
 
     /**
-     * Packs an H.264 Annex-B frame for port 10920:
-     * [4B LE (h264Bytes.size + 8)] + [h264Bytes] + [8B LE timestampMillis]
+     * Parses ackFrames credit count from REQ_RV_DATA_NEXT (0x0072) extData.
+     * Matches OEM Protocol$ReqBase.getAckFrames(): returns extData[1] if present, else 0.
      */
-    fun packH264Frame(h264Bytes: ByteArray, timestampMs: Long): ByteArray {
-        val totalPayload = h264Bytes.size + 8
-        val buf = ByteBuffer.allocate(4 + h264Bytes.size + 8).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putInt(totalPayload)
-        buf.put(h264Bytes)
-        buf.putLong(timestampMs)
-        return buf.array()
+    fun parseAckFrames(extData: ByteArray): Int {
+        if (extData.size < 2) return 0
+        return extData[1].toInt()
+    }
+
+    /**
+     * Packs an H.264 Annex-B frame for port 10920:
+     * - MovieMode (includeTimestamp = true):  [4B LE (size + 8)] + [h264Bytes] + [8B LE elapsedRealtimeMs]
+     * - NormalMode (includeTimestamp = false): [4B LE size] + [h264Bytes]
+     */
+    fun packH264Frame(
+        h264Bytes: ByteArray,
+        timestampMs: Long,
+        includeTimestamp: Boolean = true
+    ): ByteArray {
+        return if (includeTimestamp) {
+            val totalPayload = h264Bytes.size + 8
+            val buf = ByteBuffer.allocate(4 + h264Bytes.size + 8).order(ByteOrder.LITTLE_ENDIAN)
+            buf.putInt(totalPayload)
+            buf.put(h264Bytes)
+            buf.putLong(timestampMs)
+            buf.array()
+        } else {
+            val buf = ByteBuffer.allocate(4 + h264Bytes.size).order(ByteOrder.LITTLE_ENDIAN)
+            buf.putInt(h264Bytes.size)
+            buf.put(h264Bytes)
+            buf.array()
+        }
     }
 
     fun buildCtrlPacket(cmdType: Short, token: Int, payload: ByteArray = ByteArray(0)): ByteArray {

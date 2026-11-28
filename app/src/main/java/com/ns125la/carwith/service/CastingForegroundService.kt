@@ -5,10 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.ns125la.carwith.R
 import com.ns125la.carwith.display.VirtualDisplayManager
@@ -46,6 +48,7 @@ class CastingForegroundService : Service() {
     private lateinit var displayManager: VirtualDisplayManager
     private var encoder: H264SurfaceEncoder? = null
     private var server: CarbitServer? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
@@ -123,6 +126,7 @@ class CastingForegroundService : Service() {
         if (isPortraitMode) {
             setOrientation(false)
         }
+        acquireWakeLock()
         updateState(CastState.CONNECTING)
 
         val existingAddr = p2pManager.findLocalP2pAddress()
@@ -144,6 +148,7 @@ class CastingForegroundService : Service() {
                 },
                 onFailed = { err ->
                     emitLog(err)
+                    releaseWakeLock()
                     updateState(CastState.IDLE)
                 }
             )
@@ -306,8 +311,31 @@ class CastingForegroundService : Service() {
         encoder = null
         displayManager.release()
         p2pManager.disconnectDirectAp()
+        releaseWakeLock()
         updateState(CastState.IDLE)
         emitLog("投屏服务已停止")
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val existing = wakeLock
+            if (existing != null && existing.isHeld) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NS125LA:CastWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+            emitLog("已开启后台 CPU 防休眠锁 (WakeLock)")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { wl ->
+                if (wl.isHeld) wl.release()
+            }
+            wakeLock = null
+        }
     }
 
     private fun updateState(newState: CastState) {
@@ -377,5 +405,6 @@ class CastingForegroundService : Service() {
         private const val CHANNEL_ID = "ns125la_cast"
         private const val NOTIFICATION_ID = 1001
         private const val MAX_LOG_LINES = 500
+        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
     }
 }

@@ -8,9 +8,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -85,6 +88,7 @@ class SettingsActivity : AppCompatActivity() {
 
         loadSavedConfig()
         updateShizukuUi()
+        updateBatteryOptUi()
         setupClicks()
 
         val svcIntent = Intent(this, CastingForegroundService::class.java)
@@ -94,6 +98,7 @@ class SettingsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateShizukuUi()
+        updateBatteryOptUi()
     }
 
     private fun loadSavedConfig() {
@@ -125,6 +130,10 @@ class SettingsActivity : AppCompatActivity() {
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
             updateShizukuUi()
+        }
+
+        binding.btnBatteryOpt.setOnClickListener {
+            requestIgnoreBatteryOptimizations()
         }
 
         binding.btnRequestPerms.setOnClickListener {
@@ -167,6 +176,46 @@ class SettingsActivity : AppCompatActivity() {
             binding.tvShizukuState.text = "未授权"
             binding.tvShizukuState.setTextColor(ContextCompat.getColor(this, R.color.status_amber))
         }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun updateBatteryOptUi() {
+        if (isIgnoringBatteryOptimizations()) {
+            binding.btnBatteryOpt.setText(R.string.action_battery_opt_done)
+            binding.btnBatteryOpt.setTextColor(ContextCompat.getColor(this, R.color.status_green))
+        } else {
+            binding.btnBatteryOpt.setText(R.string.action_battery_opt)
+            binding.btnBatteryOpt.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        }
+    }
+
+    private fun requestIgnoreBatteryOptimizations() {
+        if (isIgnoringBatteryOptimizations()) {
+            Toast.makeText(this, "已加入电池优化白名单，息屏后台保活已开启", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        val launched = runCatching { startActivity(directIntent); true }.getOrDefault(false)
+        if (!launched) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }.onFailure {
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                    )
+                }
+            }
+        }
+        castService?.appendExternalLog("已请求忽略电池优化（后台保活）")
     }
 
     private fun appendLogLine(line: String) {

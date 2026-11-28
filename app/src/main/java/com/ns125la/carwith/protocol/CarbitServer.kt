@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit
 class CarbitServer(
     private val scope: CoroutineScope,
     private val onNegotiatedSize: (width: Int, height: Int, fps: Int, bitRate: Int) -> Unit,
+    private val onPeerConnected: () -> Unit = {},
     private val onStreamingChanged: (Boolean) -> Unit = {},
     private val onLog: (String) -> Unit
 ) {
@@ -107,6 +108,7 @@ class CarbitServer(
             val rly = CmdBaseHead.readFrom(sock.getInputStream())
             val rlyStr = String(rly.payload, StandardCharsets.UTF_8)
             onLog("10930 handshake OK: $rlyStr")
+            onPeerConnected()
             sock.close()
         } catch (e: Exception) {
             onLog("10930 handshake error: ${e.message}")
@@ -123,6 +125,7 @@ class CarbitServer(
 
     private fun handlePxcClient(sock: Socket) {
         onLog("PXC client connected: ${sock.inetAddress.hostAddress}")
+        onPeerConnected()
         try {
             sock.tcpNoDelay = true
             val input = sock.getInputStream()
@@ -195,6 +198,7 @@ class CarbitServer(
 
     private fun handleRvCtrlClient(sock: Socket) {
         onLog("RV Ctrl connected: ${sock.inetAddress.hostAddress}")
+        onPeerConnected()
         try {
             sock.tcpNoDelay = true
             val input = sock.getInputStream()

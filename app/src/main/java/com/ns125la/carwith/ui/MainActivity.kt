@@ -381,7 +381,11 @@ class MainActivity : AppCompatActivity() {
         binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(dotColor)
 
         if (isWorking) {
-            binding.btnToggleCast.setText(R.string.action_stop_cast)
+            if (state == CastingForegroundService.CastState.STREAMING) {
+                binding.btnToggleCast.setText(R.string.action_stop_cast)
+            } else {
+                binding.btnToggleCast.text = "停止连接"
+            }
             binding.btnToggleCast.setIconResource(R.drawable.ic_cast_stop)
             binding.btnToggleCast.backgroundTintList = ColorStateList.valueOf(
                 ContextCompat.getColor(this, R.color.brand_red)

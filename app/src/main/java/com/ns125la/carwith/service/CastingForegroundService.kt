@@ -22,10 +22,8 @@ import com.ns125la.carwith.ui.MainActivity
 import android.view.Surface
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 import java.text.SimpleDateFormat
@@ -56,7 +54,6 @@ class CastingForegroundService : Service() {
     private var encoder: H264SurfaceEncoder? = null
     private var server: CarbitServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var connectTimeoutJob: Job? = null
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
@@ -141,7 +138,6 @@ class CastingForegroundService : Service() {
         }
         acquireWakeLock()
         updateState(CastState.CONNECTING)
-        startConnectTimeout()
 
         val existingAddr = p2pManager.findLocalP2pAddress()
         if (existingAddr != null) {
@@ -165,7 +161,9 @@ class CastingForegroundService : Service() {
                 onFailed = { err ->
                     emitLog(err)
                     serviceScope.launch {
-                        failCastingWithNotice("未找到车辆设备，请启动车辆后重试")
+                        if (castState != CastState.IDLE) {
+                            failCastingWithNotice("未连接到车机热点，可手动重试")
+                        }
                     }
                 }
             )
@@ -180,20 +178,7 @@ class CastingForegroundService : Service() {
         )
     }
 
-    private fun startConnectTimeout() {
-        connectTimeoutJob?.cancel()
-        connectTimeoutJob = serviceScope.launch {
-            delay(CONNECT_TIMEOUT_MS)
-            if (castState == CastState.CONNECTING || castState == CastState.READY) {
-                emitLog("搜索设备超时 (10s)，已自动停止投屏")
-                failCastingWithNotice("未找到车辆设备，请启动车辆后重试")
-            }
-        }
-    }
-
     private fun failCastingWithNotice(message: String) {
-        connectTimeoutJob?.cancel()
-        connectTimeoutJob = null
         server?.stop()
         server = null
         p2pManager.disconnectDirectAp()
@@ -225,11 +210,14 @@ class CastingForegroundService : Service() {
                     reconfigureEncoderAndDisplay(w, h, fps, bitRate, keepDisplay = true)
                 }
             },
+            onPeerConnected = {
+                serviceScope.launch {
+                    emitLog("已发现并连接车辆设备")
+                }
+            },
             onStreamingChanged = { streaming ->
                 serviceScope.launch {
                     if (streaming) {
-                        connectTimeoutJob?.cancel()
-                        connectTimeoutJob = null
                         updateState(CastState.STREAMING)
                     } else if (server != null) {
                         updateState(CastState.READY)
@@ -375,21 +363,25 @@ class CastingForegroundService : Service() {
 
     fun isShizukuReady(): Boolean = displayManager.isShizukuReady()
 
-    fun stopCasting(blocking: Boolean = false) {
-        connectTimeoutJob?.cancel()
-        connectTimeoutJob = null
+    /**
+     * Stops dashboard connection and video streaming while keeping the local VirtualDisplay
+     * and Amap preview alive so the user can manually cancel/retry without losing routes.
+     */
+    fun stopCasting(releaseDisplay: Boolean = false, blocking: Boolean = false) {
         server?.stop()
         server = null
         surfaceScaler?.setEncoderSurface(null)
         encoder?.stop()
         encoder = null
-        displayManager.release(blocking = blocking)
-        surfaceScaler?.release()
-        surfaceScaler = null
         p2pManager.disconnectDirectAp()
         releaseWakeLock()
+        if (releaseDisplay) {
+            displayManager.release(blocking = blocking)
+            surfaceScaler?.release()
+            surfaceScaler = null
+        }
         updateState(CastState.IDLE)
-        emitLog("投屏服务已停止")
+        emitLog(if (releaseDisplay) "投屏服务与虚拟屏已停止" else "已手动停止投屏连接")
     }
 
     private fun acquireWakeLock() {
@@ -476,14 +468,14 @@ class CastingForegroundService : Service() {
         // If user swipes the app away while not actively casting, clean up the
         // pre-created VirtualDisplay synchronously so Amap does not jump to main screen.
         if (castState == CastState.IDLE || castState == CastState.ERROR) {
-            stopCasting(blocking = true)
+            stopCasting(releaseDisplay = true, blocking = true)
             stopSelf()
         }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        stopCasting(blocking = true)
+        stopCasting(releaseDisplay = true, blocking = true)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -492,7 +484,6 @@ class CastingForegroundService : Service() {
         private const val CHANNEL_ID = "ns125la_cast"
         private const val NOTIFICATION_ID = 1001
         private const val MAX_LOG_LINES = 500
-        private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
 
         private const val PORTRAIT_WIDTH = 960

@@ -26,6 +26,9 @@ import java.util.concurrent.Executors
 class VirtualDisplayManager(private val context: Context) {
 
     private var virtualDisplay: VirtualDisplay? = null
+    private var shizukuDisplayManager: Any? = null
+    private var shizukuDisplayCallback: Any? = null
+    private var shizukuDisplayId: Int = -1
     private val inputExecutor = Executors.newSingleThreadExecutor()
     private var cachedInputManager: Any? = null
     private var cachedInjectMethod: Method? = null
@@ -33,10 +36,21 @@ class VirtualDisplayManager(private val context: Context) {
     private var directInputUnavailable = false
 
     val displayId: Int
-        get() = virtualDisplay?.display?.displayId ?: -1
+        get() = if (shizukuDisplayId > 0) shizukuDisplayId else (virtualDisplay?.display?.displayId ?: -1)
 
     fun createDisplay(width: Int, height: Int, dpi: Int = 160, surface: Surface): Int {
         release(blocking = true)
+
+        // Prefer creating an ALWAYS_UNLOCKED + OWN_DISPLAY_GROUP + TRUSTED VirtualDisplay
+        // via Shizuku's IDisplayManager so locking the phone screen never pauses Amap.
+        if (isShizukuReady() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val privId = createPrivilegedDisplayViaShizuku(width, height, dpi, surface)
+            if (privId > 0) {
+                applyOrientationLockAsync(privId)
+                return privId
+            }
+        }
+
         val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val baseFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
@@ -75,6 +89,15 @@ class VirtualDisplayManager(private val context: Context) {
      * while preserving navigation/search state.
      */
     fun resizeOrCreateDisplay(width: Int, height: Int, dpi: Int = 160, surface: Surface): Int {
+        if (shizukuDisplayId > 0 && shizukuDisplayManager != null && shizukuDisplayCallback != null) {
+            val ok = resizePrivilegedDisplayViaShizuku(width, height, dpi, surface)
+            if (ok) {
+                if (isShizukuReady()) {
+                    applyOrientationLockAsync(shizukuDisplayId)
+                }
+                return shizukuDisplayId
+            }
+        }
         val existing = virtualDisplay
         if (existing != null && displayId > 0) {
             existing.setSurface(surface)
@@ -85,6 +108,156 @@ class VirtualDisplayManager(private val context: Context) {
             return displayId
         }
         return createDisplay(width, height, dpi, surface)
+    }
+
+    private fun createPrivilegedDisplayViaShizuku(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface
+    ): Int {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+            }
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val rawBinder = getService.invoke(null, "display") as? IBinder ?: return -1
+            val wrapped = ShizukuBinderWrapper(rawBinder)
+            val stubClass = Class.forName("android.hardware.display.IDisplayManager\$Stub")
+            val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
+            val idm = asInterface.invoke(null, wrapped) ?: return -1
+
+            // Build VirtualDisplayConfig with ALWAYS_UNLOCKED + OWN_DISPLAY_GROUP + TRUSTED
+            val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED or
+                VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP or
+                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
+
+            val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
+            val builderCtor = builderClass.getConstructor(
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            val builder = builderCtor.newInstance("NS125LA-CastDisplay", width, height, dpi)
+            builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
+            builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
+            val config = builderClass.getMethod("build").invoke(builder)
+
+            // Create a dummy IVirtualDisplayCallback Binder stub
+            val cbStubClass = Class.forName("android.hardware.display.IVirtualDisplayCallback\$Stub")
+            val cbProxy = java.lang.reflect.Proxy.newProxyInstance(
+                cbStubClass.classLoader,
+                arrayOf(Class.forName("android.hardware.display.IVirtualDisplayCallback"))
+            ) { _, method, _ ->
+                when (method.name) {
+                    "asBinder" -> android.os.Binder()
+                    "toString" -> "NS125LA-VirtualDisplayCallback"
+                    "hashCode" -> 0
+                    "equals" -> false
+                    else -> null
+                }
+            }
+            // Prefer real Binder subclass of IVirtualDisplayCallback$Stub via anonymous Binder token if needed
+            val realCallback = createVirtualDisplayCallbackBinder() ?: cbProxy
+
+            val createMethod = idm.javaClass.methods.firstOrNull { m ->
+                m.name == "createVirtualDisplay" &&
+                    m.parameterTypes.isNotEmpty() &&
+                    m.parameterTypes[0].name == "android.hardware.display.VirtualDisplayConfig"
+            } ?: return -1
+
+            val args = Array<Any?>(createMethod.parameterTypes.size) { idx ->
+                val pt = createMethod.parameterTypes[idx]
+                when {
+                    pt.name == "android.hardware.display.VirtualDisplayConfig" -> config
+                    pt.name == "android.hardware.display.IVirtualDisplayCallback" -> realCallback
+                    pt == String::class.java -> "com.android.shell"
+                    pt == Int::class.javaPrimitiveType -> -1
+                    else -> null
+                }
+            }
+            val newId = (createMethod.invoke(idm, *args) as? Int) ?: -1
+            if (newId > 0) {
+                shizukuDisplayManager = idm
+                shizukuDisplayCallback = realCallback
+                shizukuDisplayId = newId
+                Log.i("VirtualDisplay", "Created privileged ALWAYS_UNLOCKED VirtualDisplay id=$newId")
+            }
+            newId
+        } catch (t: Throwable) {
+            Log.w("VirtualDisplay", "createPrivilegedDisplayViaShizuku failed, falling back", t)
+            -1
+        }
+    }
+
+    private fun createVirtualDisplayCallbackBinder(): Any? {
+        return try {
+            val cbInterface = Class.forName("android.hardware.display.IVirtualDisplayCallback")
+            val descriptor = "android.hardware.display.IVirtualDisplayCallback"
+            val binder = object : android.os.Binder() {
+                override fun onTransact(
+                    code: Int,
+                    data: android.os.Parcel,
+                    reply: android.os.Parcel?,
+                    flags: Int
+                ): Boolean {
+                    if (code == INTERFACE_TRANSACTION) {
+                        reply?.writeString(descriptor)
+                        return true
+                    }
+                    return true
+                }
+            }
+            // Wrap our local Binder as IVirtualDisplayCallback proxy
+            java.lang.reflect.Proxy.newProxyInstance(
+                cbInterface.classLoader,
+                arrayOf(cbInterface)
+            ) { _, method, _ ->
+                when (method.name) {
+                    "asBinder" -> binder
+                    "toString" -> "NS125LA-VDCB"
+                    "hashCode" -> binder.hashCode()
+                    "equals" -> false
+                    else -> null
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w("VirtualDisplay", "createVirtualDisplayCallbackBinder failed", t)
+            null
+        }
+    }
+
+    private fun resizePrivilegedDisplayViaShizuku(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface
+    ): Boolean {
+        val idm = shizukuDisplayManager ?: return false
+        val cb = shizukuDisplayCallback ?: return false
+        return try {
+            val cbInterface = Class.forName("android.hardware.display.IVirtualDisplayCallback")
+            val setSurface = idm.javaClass.getMethod("setVirtualDisplaySurface", cbInterface, Surface::class.java)
+            setSurface.invoke(idm, cb, surface)
+            val resize = idm.javaClass.getMethod(
+                "resizeVirtualDisplay",
+                cbInterface,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            resize.invoke(idm, cb, width, height, dpi)
+            true
+        } catch (t: Throwable) {
+            Log.w("VirtualDisplay", "resizePrivilegedDisplayViaShizuku failed", t)
+            false
+        }
     }
 
     private fun applyOrientationLockAsync(targetDisplayId: Int) {
@@ -331,16 +504,30 @@ class VirtualDisplayManager(private val context: Context) {
     }
 
     fun release(blocking: Boolean = false) {
-        val vd = virtualDisplay ?: return
-        val id = vd.display?.displayId ?: -1
+        val vd = virtualDisplay
+        val idm = shizukuDisplayManager
+        val cb = shizukuDisplayCallback
+        val id = displayId
         virtualDisplay = null
+        shizukuDisplayManager = null
+        shizukuDisplayCallback = null
+        shizukuDisplayId = -1
+        if (vd == null && (idm == null || cb == null)) return
+
         val cleanup: () -> Unit = {
             if (id > 0 && isShizukuReady()) {
                 // Stop Amap before releasing the VirtualDisplay so Android does not
                 // reparent its task back onto the phone's main display.
                 runShizukuCmd(arrayOf("am", "force-stop", "com.autonavi.minimap"))
             }
-            runCatching { vd.release() }
+            if (idm != null && cb != null) {
+                runCatching {
+                    val cbInterface = Class.forName("android.hardware.display.IVirtualDisplayCallback")
+                    val rel = idm.javaClass.getMethod("releaseVirtualDisplay", cbInterface)
+                    rel.invoke(idm, cb)
+                }
+            }
+            runCatching { vd?.release() }
             Unit
         }
         if (blocking) {
@@ -351,7 +538,10 @@ class VirtualDisplayManager(private val context: Context) {
     }
 
     companion object {
-        // Hidden DisplayManager flag: destroy content instead of moving tasks to default display
+        // Hidden DisplayManager flags
         private const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+        private const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10
+        private const val VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP = 1 shl 11
+        private const val VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 shl 12
     }
 }

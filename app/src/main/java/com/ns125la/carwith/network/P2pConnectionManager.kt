@@ -109,7 +109,7 @@ class P2pConnectionManager(
             }
         }
         activeCallback = cb
-        cm.requestNetwork(request, cb, 10_000)
+        cm.requestNetwork(request, cb)
     }
 
     fun disconnectDirectAp() {

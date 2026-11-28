@@ -147,7 +147,8 @@ class SettingsActivity : AppCompatActivity() {
 
         binding.btnResetDisplay.setOnClickListener {
             castService?.resetVirtualDisplay()
-            Toast.makeText(this, "已重置虚拟屏", Toast.LENGTH_SHORT).show()
+            castService?.launchAmapOnVirtualDisplay()
+            Toast.makeText(this, "已重置虚拟屏并重新启动高德", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnCopyLogs.setOnClickListener {

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="360dp"
+    android:height="780dp"
+    android:viewportWidth="360"
+    android:viewportHeight="780">
+
+    <!-- Base multi-stop fresh morning sky to soft mint-cream gradient -->
+    <path android:pathData="M0,0h360v780h-360z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="360"
+                android:endY="780"
+                android:type="linear">
+                <item android:color="#DFF1FF" android:offset="0.0" />
+                <item android:color="#F2F8FE" android:offset="0.45" />
+                <item android:color="#F7FBFC" android:offset="0.72" />
+                <item android:color="#EBF7F4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft top-right sky cyan ambient glow -->
+    <path android:pathData="M310,95m-165,0a165,165 0,1 1,330 0a165,165 0,1 1,-330 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="310"
+                android:centerY="95"
+                android:gradientRadius="165"
+                android:type="radial">
+                <item android:color="#527DD3FC" android:offset="0.0" />
+                <item android:color="#007DD3FC" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft mid-left warm peach-cream pastel glow (echoing NS125LA retro tone) -->
+    <path android:pathData="M30,440m-170,0a170,170 0,1 1,340 0a170,170 0,1 1,-340 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="30"
+                android:centerY="440"
+                android:gradientRadius="170"
+                android:type="radial">
+                <item android:color="#38FDBA74" android:offset="0.0" />
+                <item android:color="#00FDBA74" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft bottom-right mint breeze glow -->
+    <path android:pathData="M320,710m-180,0a180,180 0,1 1,360 0a180,180 0,1 1,-360 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="320"
+                android:centerY="710"
+                android:gradientRadius="180"
+                android:type="radial">
+                <item android:color="#4A6EE7B7" android:offset="0.0" />
+                <item android:color="#006EE7B7" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle airy wind-curve decoration lines -->
+    <path
+        android:pathData="M-20,175 Q140,120 380,195"
+        android:strokeWidth="1.2"
+        android:strokeColor="#38FFFFFF" />
+    <path
+        android:pathData="M-20,650 Q190,605 380,675"
+        android:strokeWidth="1.2"
+        android:strokeColor="#44FFFFFF" />
+</vector>

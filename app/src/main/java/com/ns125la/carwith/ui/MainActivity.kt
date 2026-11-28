@@ -1,6 +1,9 @@
 package com.ns125la.carwith.ui
 
 import android.Manifest
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
@@ -12,11 +15,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.transition.TransitionManager
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
-import android.widget.LinearLayout
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -25,7 +29,6 @@ import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.databinding.ActivityMainBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
-import com.ns125la.carwith.encoder.H264PreviewDecoder
 import com.ns125la.carwith.service.CastingForegroundService
 import rikka.shizuku.Shizuku
 import kotlin.math.hypot
@@ -38,10 +41,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var displayHelper: VirtualDisplayManager
 
     private var castService: CastingForegroundService? = null
-    private var previewDecoder: H264PreviewDecoder? = null
     private var previewSurface: Surface? = null
-    private var decoderWidth = 0
-    private var decoderHeight = 0
+    private var breathingAnimator: AnimatorSet? = null
 
     private var downX = 0f
     private var downY = 0f
@@ -50,6 +51,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         castService?.appendExternalLog("权限结果: $results")
+        renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
     }
 
     private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
@@ -60,6 +62,7 @@ class MainActivity : AppCompatActivity() {
                 "Shizuku 授权被拒绝"
             }
             castService?.appendExternalLog(msg)
+            renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
     }
@@ -68,28 +71,39 @@ class MainActivity : AppCompatActivity() {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as CastingForegroundService.LocalBinder
             castService = binder.getService().apply {
-                framePreviewListener = { nal ->
-                    previewDecoder?.submitFrame(nal)
-                }
                 stateListener = { state ->
                     runOnUiThread { renderCastState(state) }
+                }
+                errorListener = { msg ->
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    }
                 }
                 displaySizeListener = { w, h, portrait ->
                     runOnUiThread {
                         renderOrientation(portrait)
                         updatePreviewAspectRatio(w, h)
-                        restartPreviewDecoder(w, h)
                         updatePlaceholderVisibility()
                     }
                 }
             }
             val svc = castService ?: return
+            svc.setPreviewSurface(previewSurface)
             renderCastState(svc.castState)
             renderOrientation(svc.isPortraitMode)
-            updatePreviewAspectRatio(svc.currentWidth, svc.currentHeight)
-            restartPreviewDecoder(svc.currentWidth, svc.currentHeight)
+            updatePreviewAspectRatio(svc.currentWidth, svc.currentHeight, animate = false)
             updatePlaceholderVisibility()
             svc.appendExternalLog("主界面已连接前台投屏服务")
+
+            // Auto-launch Amap in portrait mode on cold entry when idle and Shizuku is ready
+            if (svc.castState == CastingForegroundService.CastState.IDLE &&
+                !svc.isVirtualDisplayActive &&
+                svc.isShizukuReady()
+            ) {
+                svc.setOrientation(true)
+                svc.launchAmapOnVirtualDisplay()
+                updatePlaceholderVisibility()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -113,7 +127,24 @@ class MainActivity : AppCompatActivity() {
         bindService(svcIntent, serviceConn, Context.BIND_AUTO_CREATE)
 
         setupClicks()
+        setupFloatingShadow()
         setupPreviewAndTouch()
+        renderCastState(CastingForegroundService.CastState.IDLE)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
+    }
+
+    private fun setupFloatingShadow() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val skyShadow = 0xFF1A6FA8.toInt()
+            binding.previewCard.outlineAmbientShadowColor = skyShadow
+            binding.previewCard.outlineSpotShadowColor = skyShadow
+            binding.layoutActionDock.outlineAmbientShadowColor = skyShadow
+            binding.layoutActionDock.outlineSpotShadowColor = skyShadow
+        }
     }
 
     private fun setupClicks() {
@@ -123,19 +154,16 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnToggleCast.setOnClickListener {
             val svc = castService ?: return@setOnClickListener
-            if (svc.castState == CastingForegroundService.CastState.IDLE) {
+            val isWorking = svc.castState == CastingForegroundService.CastState.CONNECTING ||
+                svc.castState == CastingForegroundService.CastState.READY ||
+                svc.castState == CastingForegroundService.CastState.STREAMING
+            if (!isWorking) {
                 svc.startCasting(prefs.dashboardIp, prefs.ssid, prefs.passphrase)
+                if (!svc.isVirtualDisplayActive && svc.isShizukuReady()) {
+                    svc.launchAmapOnVirtualDisplay()
+                }
             } else {
                 svc.stopCasting()
-            }
-        }
-
-        binding.btnLaunchAmap.setOnClickListener {
-            val svc = castService ?: return@setOnClickListener
-            val ok = svc.launchAmapOnVirtualDisplay()
-            updatePlaceholderVisibility()
-            if (!ok) {
-                Toast.makeText(this, "启动高德失败，请检查 Shizuku 授权", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -154,24 +182,25 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun setupPreviewAndTouch() {
         binding.previewStage.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            val w = castService?.currentWidth ?: 800
-            val h = castService?.currentHeight ?: 480
+            val w = castService?.currentWidth ?: 960
+            val h = castService?.currentHeight ?: 1840
             updatePreviewAspectRatio(w, h, animate = false)
         }
 
         binding.surfacePreview.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 previewSurface = holder.surface
-                val w = castService?.currentWidth ?: 800
-                val h = castService?.currentHeight ?: 480
-                restartPreviewDecoder(w, h)
+                castService?.setPreviewSurface(holder.surface)
             }
 
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                previewSurface = holder.surface
+                castService?.setPreviewSurface(holder.surface)
+            }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 previewSurface = null
-                stopPreviewDecoder()
+                castService?.setPreviewSurface(null)
             }
         })
 
@@ -180,6 +209,13 @@ class MainActivity : AppCompatActivity() {
             if (!svc.isVirtualDisplayActive) return@setOnTouchListener false
             val vw = v.width.toFloat().coerceAtLeast(1f)
             val vh = v.height.toFloat().coerceAtLeast(1f)
+
+            // Prefer real-time multi-touch injection (supports pinch-to-zoom & smooth drag)
+            if (svc.injectMotionEvent(event, vw, vh)) {
+                return@setOnTouchListener true
+            }
+
+            // Fallback to shell tap/swipe when direct binder injection is unavailable
             val tx = ((event.x / vw) * svc.currentWidth).coerceIn(0f, svc.currentWidth.toFloat())
             val ty = ((event.y / vh) * svc.currentHeight).coerceIn(0f, svc.currentHeight.toFloat())
             when (event.actionMasked) {
@@ -199,110 +235,152 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun restartPreviewDecoder(width: Int, height: Int) {
-        val surface = previewSurface ?: return
-        if (!surface.isValid) return
-        if (previewDecoder != null && decoderWidth == width && decoderHeight == height) {
-            return
-        }
-        stopPreviewDecoder()
-        decoderWidth = width
-        decoderHeight = height
-        previewDecoder = H264PreviewDecoder(width, height, surface).apply { start() }
-    }
-
-    private fun stopPreviewDecoder() {
-        previewDecoder?.stop()
-        previewDecoder = null
-        decoderWidth = 0
-        decoderHeight = 0
-    }
-
     private fun updatePreviewAspectRatio(videoW: Int, videoH: Int, animate: Boolean = true) {
         val stageW = binding.previewStage.width - binding.previewStage.paddingLeft - binding.previewStage.paddingRight
         val stageH = binding.previewStage.height - binding.previewStage.paddingTop - binding.previewStage.paddingBottom
         if (stageW <= 0 || stageH <= 0 || videoW <= 0 || videoH <= 0) return
 
         val isPortrait = videoH > videoW
+        binding.ridingSceneBg.setShowScooterScene(!isPortrait)
         val density = resources.displayMetrics.density
-
-        // Show animated riding banner + tip in landscape; hide in portrait so map gets full height
-        val targetBannerVis = if (isPortrait) View.GONE else View.VISIBLE
-        val visibilityChanged = binding.ridingBanner.visibility != targetBannerVis
-
-        if (animate && visibilityChanged) {
-            TransitionManager.beginDelayedTransition(binding.previewStage)
-        }
-        binding.ridingBanner.visibility = targetBannerVis
-        binding.tvLandscapeTip.visibility = targetBannerVis
-
         val videoRatio = videoW.toFloat() / videoH.toFloat()
+
+        // Reserve space for the coupled action dock (54dp) + gap (12dp)
+        val dockAndGap = (66 * density).roundToInt()
+        val maxCardW = if (isPortrait) stageW else (stageW * 0.96f).roundToInt()
         val maxCardH = if (isPortrait) {
-            stageH
+            (stageH - dockAndGap).coerceAtLeast(1)
         } else {
-            // Reserve space for riding banner + spacing + tip in landscape mode
-            val reserved = (112 + 16 + 14 + 24) * density
-            (stageH - reserved).roundToInt().coerceAtLeast((160 * density).roundToInt())
+            ((stageH - dockAndGap) * 0.58f).roundToInt().coerceAtLeast(1)
         }
 
         val targetW: Int
         val targetH: Int
-        if (stageW.toFloat() / maxCardH.toFloat() > videoRatio) {
+        if (maxCardW.toFloat() / maxCardH.toFloat() > videoRatio) {
             targetH = maxCardH
             targetW = (maxCardH * videoRatio).roundToInt().coerceAtLeast(1)
         } else {
-            targetW = stageW
-            targetH = (stageW / videoRatio).roundToInt().coerceAtLeast(1)
+            targetW = maxCardW
+            targetH = (maxCardW / videoRatio).roundToInt().coerceAtLeast(1)
         }
 
-        val lp = binding.previewCard.layoutParams as? LinearLayout.LayoutParams
-            ?: LinearLayout.LayoutParams(targetW, targetH)
+        val lp = binding.previewCard.layoutParams as? FrameLayout.LayoutParams
+            ?: FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
+
+        val shadowInset = (14 * density).roundToInt()
+        val shadowW = (targetW - shadowInset * 2).coerceAtLeast(1)
+        val shadowH = (targetH - (8 * density).roundToInt()).coerceAtLeast(1)
+        val shadowLp = binding.viewFloatingShadow.layoutParams as? FrameLayout.LayoutParams
+            ?: FrameLayout.LayoutParams(shadowW, shadowH, Gravity.CENTER)
+
         if (lp.width != targetW || lp.height != targetH) {
             if (animate) {
                 TransitionManager.beginDelayedTransition(binding.previewStage)
             }
             lp.width = targetW
             lp.height = targetH
+            lp.gravity = Gravity.CENTER
             binding.previewCard.layoutParams = lp
+
+            shadowLp.width = shadowW
+            shadowLp.height = shadowH
+            shadowLp.gravity = Gravity.CENTER
+            binding.viewFloatingShadow.layoutParams = shadowLp
+        }
+
+        val dur = if (animate) 220L else 0L
+        val groupShiftY = if (isPortrait) 0f else -stageH * 0.09f
+        binding.previewCardWrapper.animate().translationY(groupShiftY).setDuration(dur).start()
+        binding.viewFloatingShadow.translationY = 14 * density
+        binding.layoutActionDock.animate().translationY(groupShiftY).setDuration(dur).start()
+
+        // Match bottom action dock width to previewCard width for clean visual alignment
+        val dockLp = binding.layoutActionDock.layoutParams
+        if (dockLp.width != targetW) {
+            dockLp.width = targetW
+            binding.layoutActionDock.layoutParams = dockLp
         }
     }
 
-    private fun renderCastState(state: CastingForegroundService.CastState) {
-        val dotColorRes: Int
-        val statusTextRes: Int
-        val isActive = state != CastingForegroundService.CastState.IDLE
+    private fun hasAllRequiredPermissions(): Boolean {
+        val locGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val nearbyGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return locGranted && nearbyGranted && displayHelper.isShizukuReady()
+    }
 
+    private fun startBreathingLight() {
+        if (breathingAnimator?.isRunning == true) return
+        val sx = ObjectAnimator.ofFloat(binding.viewStatusHalo, View.SCALE_X, 0.85f, 1.45f).apply {
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            duration = 900L
+        }
+        val sy = ObjectAnimator.ofFloat(binding.viewStatusHalo, View.SCALE_Y, 0.85f, 1.45f).apply {
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            duration = 900L
+        }
+        val alpha = ObjectAnimator.ofFloat(binding.viewStatusHalo, View.ALPHA, 0.16f, 0.50f).apply {
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            duration = 900L
+        }
+        breathingAnimator = AnimatorSet().apply {
+            playTogether(sx, sy, alpha)
+            start()
+        }
+    }
+
+    private fun stopBreathingLight() {
+        breathingAnimator?.cancel()
+        breathingAnimator = null
+        binding.viewStatusHalo.scaleX = 1f
+        binding.viewStatusHalo.scaleY = 1f
+        binding.viewStatusHalo.alpha = 0.24f
+    }
+
+    private fun renderCastState(state: CastingForegroundService.CastState) {
+        val isWorking = state == CastingForegroundService.CastState.CONNECTING ||
+            state == CastingForegroundService.CastState.READY ||
+            state == CastingForegroundService.CastState.STREAMING
+
+        val dotColorRes: Int
         when (state) {
-            CastingForegroundService.CastState.IDLE -> {
-                dotColorRes = R.color.text_muted
-                statusTextRes = R.string.status_idle
+            CastingForegroundService.CastState.ERROR -> {
+                dotColorRes = R.color.brand_red
+                stopBreathingLight()
             }
-            CastingForegroundService.CastState.CONNECTING -> {
-                dotColorRes = R.color.status_amber
-                statusTextRes = R.string.status_connecting
-            }
-            CastingForegroundService.CastState.READY -> {
-                dotColorRes = R.color.accent_cyan
-                statusTextRes = R.string.status_ready
-            }
+            CastingForegroundService.CastState.CONNECTING,
+            CastingForegroundService.CastState.READY,
             CastingForegroundService.CastState.STREAMING -> {
                 dotColorRes = R.color.status_green
-                statusTextRes = R.string.status_streaming
+                startBreathingLight()
+            }
+            CastingForegroundService.CastState.IDLE -> {
+                dotColorRes = if (hasAllRequiredPermissions()) {
+                    R.color.status_green
+                } else {
+                    R.color.status_amber
+                }
+                stopBreathingLight()
             }
         }
 
         val dotColor = ContextCompat.getColor(this, dotColorRes)
         binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
-        binding.tvStatus.setText(statusTextRes)
-        binding.tvStatus.setTextColor(
-            if (state == CastingForegroundService.CastState.IDLE) {
-                ContextCompat.getColor(this, R.color.text_secondary)
-            } else {
-                dotColor
-            }
-        )
+        binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(dotColor)
 
-        if (isActive) {
+        if (isWorking) {
             binding.btnToggleCast.setText(R.string.action_stop_cast)
             binding.btnToggleCast.setIconResource(R.drawable.ic_cast_stop)
             binding.btnToggleCast.backgroundTintList = ColorStateList.valueOf(
@@ -323,12 +401,12 @@ class MainActivity : AppCompatActivity() {
             binding.btnToggleCast.iconTint = ColorStateList.valueOf(white)
         }
 
-        binding.ridingBanner.setRidingActive(isActive)
+        binding.ridingSceneBg.setRidingActive(isWorking)
         updatePlaceholderVisibility()
     }
 
     private fun renderOrientation(isPortrait: Boolean) {
-        binding.tvOrientationLabel.text = if (isPortrait) "切横屏" else "切竖屏"
+        binding.btnToggleOrientation.text = if (isPortrait) "横屏" else "竖屏"
     }
 
     private fun updatePlaceholderVisibility() {
@@ -348,13 +426,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopBreathingLight()
         runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
         castService?.apply {
-            framePreviewListener = null
+            setPreviewSurface(null)
             stateListener = null
+            errorListener = null
             displaySizeListener = null
         }
-        stopPreviewDecoder()
         runCatching { unbindService(serviceConn) }
         super.onDestroy()
     }

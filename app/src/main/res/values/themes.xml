@@ -7,8 +7,8 @@
         <item name="colorSurface">@color/bg_surface</item>
         <item name="colorOnSurface">@color/text_primary</item>
         <item name="android:colorBackground">@color/bg_canvas</item>
-        <item name="android:statusBarColor">@color/bg_canvas</item>
-        <item name="android:navigationBarColor">@color/bg_canvas</item>
+        <item name="android:statusBarColor">#D6EEFF</item>
+        <item name="android:navigationBarColor">#DCE9F5</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
     </style>

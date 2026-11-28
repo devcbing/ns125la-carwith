@@ -17,7 +17,7 @@
 
     <string name="preview_title">导航预览</string>
     <string name="preview_placeholder_title">准备出发</string>
-    <string name="preview_placeholder_desc">点击下方「开始投屏」或「启动高德」即可在此触控操作</string>
+    <string name="preview_placeholder_desc">点击下方「开始投屏」即可连接 NS125LA 仪表开始导航</string>
 
     <string name="settings_title">设置与调试</string>
     <string name="settings_section_connection">车机连接配置</string>

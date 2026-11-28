@@ -54,5 +54,6 @@ jobs:
         with:
           tag_name: ${{ steps.apk.outputs.tag }}
           name: NS125LA CarWith ${{ steps.apk.outputs.tag }}
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true
           files: ${{ steps.apk.outputs.apk_path }}

@@ -7,8 +7,17 @@ import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.MotionEvent
 import android.view.Surface
+import org.lsposed.hiddenapibypass.HiddenApiBypass
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuBinderWrapper
+import java.lang.reflect.Method
+import java.util.concurrent.Executors
 
 /**
  * Creates and dynamically resizes a VirtualDisplay backed by the MediaCodec input Surface,
@@ -17,24 +26,42 @@ import rikka.shizuku.Shizuku
 class VirtualDisplayManager(private val context: Context) {
 
     private var virtualDisplay: VirtualDisplay? = null
+    private val inputExecutor = Executors.newSingleThreadExecutor()
+    private var cachedInputManager: Any? = null
+    private var cachedInjectMethod: Method? = null
+    private var cachedSetDisplayIdMethod: Method? = null
+    private var directInputUnavailable = false
 
     val displayId: Int
         get() = virtualDisplay?.display?.displayId ?: -1
 
     fun createDisplay(width: Int, height: Int, dpi: Int = 160, surface: Surface): Int {
-        release()
+        release(blocking = true)
         val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+        val baseFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-        virtualDisplay = dm.createVirtualDisplay(
-            "NS125LA-CastDisplay",
-            width,
-            height,
-            dpi,
-            surface,
-            flags
-        )
+        // Request WMS to destroy virtual display content on removal/process death so Amap
+        // never gets reparented onto the phone's main screen if the app is killed or uninstalled.
+        virtualDisplay = try {
+            dm.createVirtualDisplay(
+                "NS125LA-CastDisplay",
+                width,
+                height,
+                dpi,
+                surface,
+                baseFlags or VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL
+            )
+        } catch (_: SecurityException) {
+            dm.createVirtualDisplay(
+                "NS125LA-CastDisplay",
+                width,
+                height,
+                dpi,
+                surface,
+                baseFlags
+            )
+        }
         val id = displayId
         if (id > 0 && isShizukuReady()) {
             applyOrientationLockAsync(id)
@@ -65,7 +92,136 @@ class VirtualDisplayManager(private val context: Context) {
             runShizukuCmd(arrayOf("wm", "set-ignore-orientation-request", "-d", targetDisplayId.toString(), "true"))
             runShizukuCmd(arrayOf("wm", "fixed-to-user-rotation", "-d", targetDisplayId.toString(), "enabled"))
             runShizukuCmd(arrayOf("wm", "user-rotation", "-d", targetDisplayId.toString(), "lock", "0"))
+            setDisplayImePolicy(targetDisplayId, 1) // DISPLAY_IME_POLICY_FALLBACK_DISPLAY
         }.start()
+    }
+
+    private fun setDisplayImePolicy(targetDisplayId: Int, policy: Int) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+            }
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val rawBinder = getService.invoke(null, "window") as? IBinder ?: return
+            val wrapped = ShizukuBinderWrapper(rawBinder)
+            val stubClass = Class.forName("android.view.IWindowManager\$Stub")
+            val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
+            val wm = asInterface.invoke(null, wrapped) ?: return
+            val method = wm.javaClass.getMethod(
+                "setDisplayImePolicy",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            method.invoke(wm, targetDisplayId, policy)
+        } catch (t: Throwable) {
+            Log.w("VirtualDisplay", "setDisplayImePolicy failed", t)
+        }
+    }
+
+    /**
+     * Injects a real-time multi-touch MotionEvent (supports pinch-to-zoom, two-finger rotate/tilt,
+     * smooth dragging, and long-press) directly into the VirtualDisplay via Shizuku IInputManager.
+     * Returns false if direct injection is unavailable so caller can fall back to shell input.
+     */
+    fun injectMotionEvent(
+        sourceEvent: MotionEvent,
+        viewWidth: Float,
+        viewHeight: Float,
+        displayWidth: Int,
+        displayHeight: Int
+    ): Boolean {
+        val id = displayId
+        if (id <= 0 || !isShizukuReady() || directInputUnavailable) return false
+        if (!ensureDirectInputReady()) return false
+        if (viewWidth <= 0f || viewHeight <= 0f || displayWidth <= 0 || displayHeight <= 0) return false
+
+        val pointerCount = sourceEvent.pointerCount
+        if (pointerCount <= 0) return false
+
+        val props = Array(pointerCount) { i ->
+            MotionEvent.PointerProperties().also { sourceEvent.getPointerProperties(i, it) }
+        }
+        val coords = Array(pointerCount) { i ->
+            MotionEvent.PointerCoords().also {
+                sourceEvent.getPointerCoords(i, it)
+                it.x = ((it.x / viewWidth) * displayWidth).coerceIn(0f, displayWidth.toFloat())
+                it.y = ((it.y / viewHeight) * displayHeight).coerceIn(0f, displayHeight.toFloat())
+                if (it.pressure <= 0f) it.pressure = 1f
+                if (it.size <= 0f) it.size = 1f
+            }
+        }
+
+        val mapped = MotionEvent.obtain(
+            sourceEvent.downTime,
+            sourceEvent.eventTime,
+            sourceEvent.action,
+            pointerCount,
+            props,
+            coords,
+            sourceEvent.metaState,
+            sourceEvent.buttonState,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0
+        )
+
+        val isSingleFingerUp = sourceEvent.actionMasked == MotionEvent.ACTION_UP && pointerCount == 1
+        inputExecutor.execute {
+            try {
+                if (isSingleFingerUp) {
+                    // Wait briefly so the main display finishes its own ACTION_UP focus cycle;
+                    // otherwise InputMethodManager rejects re-opening the IME on the virtual display.
+                    Thread.sleep(45)
+                }
+                cachedSetDisplayIdMethod?.invoke(mapped, id)
+                cachedInjectMethod?.invoke(cachedInputManager, mapped, 0)
+            } catch (t: Throwable) {
+                Log.w("VirtualDisplay", "Direct injectInputEvent failed", t)
+                directInputUnavailable = true
+            } finally {
+                runCatching { mapped.recycle() }
+            }
+        }
+        return true
+    }
+
+    private fun ensureDirectInputReady(): Boolean {
+        if (cachedInputManager != null && cachedInjectMethod != null && cachedSetDisplayIdMethod != null) {
+            return true
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+            }
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val rawBinder = getService.invoke(null, "input") as? IBinder ?: return false
+            val wrapped = ShizukuBinderWrapper(rawBinder)
+            val stubClass = Class.forName("android.hardware.input.IInputManager\$Stub")
+            val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
+            val im = asInterface.invoke(null, wrapped) ?: return false
+            val injectMethod = im.javaClass.getMethod(
+                "injectInputEvent",
+                InputEvent::class.java,
+                Int::class.javaPrimitiveType
+            )
+            val setDisplayId = MotionEvent::class.java.getMethod(
+                "setDisplayId",
+                Int::class.javaPrimitiveType
+            )
+            cachedInputManager = im
+            cachedInjectMethod = injectMethod
+            cachedSetDisplayIdMethod = setDisplayId
+            true
+        } catch (t: Throwable) {
+            Log.w("VirtualDisplay", "ensureDirectInputReady failed", t)
+            directInputUnavailable = true
+            false
+        }
     }
 
     fun injectTap(x: Float, y: Float) {
@@ -174,19 +330,28 @@ class VirtualDisplayManager(private val context: Context) {
         return runShizukuCmd(cmd)
     }
 
-    fun release() {
+    fun release(blocking: Boolean = false) {
         val vd = virtualDisplay ?: return
         val id = vd.display?.displayId ?: -1
         virtualDisplay = null
-        if (id > 0 && isShizukuReady()) {
-            Thread {
+        val cleanup: () -> Unit = {
+            if (id > 0 && isShizukuReady()) {
                 // Stop Amap before releasing the VirtualDisplay so Android does not
                 // reparent its task back onto the phone's main display.
                 runShizukuCmd(arrayOf("am", "force-stop", "com.autonavi.minimap"))
-                runCatching { vd.release() }
-            }.start()
-        } else {
+            }
             runCatching { vd.release() }
+            Unit
         }
+        if (blocking) {
+            cleanup()
+        } else {
+            Thread(cleanup, "VirtualDisplayRelease").start()
+        }
+    }
+
+    companion object {
+        // Hidden DisplayManager flag: destroy content instead of moving tasks to default display
+        private const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
     }
 }

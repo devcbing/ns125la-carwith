@@ -6,158 +6,62 @@
     android:viewportHeight="108">
 
     <!--
-        NS125LA ("小拉") Retro Scooter - Anime Line-Art Emblem
-        Strictly centered within the 66dp Adaptive Icon safe circle (22..86)
-        so it fits cleanly on Xiaomi/HyperOS, Pixel, and all launcher masks.
+        CarPlay-inspired Emblem + Retro NS125LA "LA" Corner Badge
+        All geometry sits safely inside the 66dp Adaptive Icon safe circle (22..86).
     -->
 
-    <!-- Soft ground shadow -->
+    <!-- Outer CarPlay-style Rounded C-Arc Ring -->
     <path
-        android:pathData="M30,78.5 L78,78.5"
-        android:strokeWidth="2.8"
-        android:strokeColor="#331E3A5F"
+        android:pathData="M67.5,35.5
+            A22.5,22.5 0 1,0 67.5,72.5"
+        android:strokeWidth="6.2"
+        android:strokeColor="#FFFFFF"
         android:strokeLineCap="round" />
 
-    <!-- Anime breeze speed lines behind scooter -->
+    <!-- Right-pointing Rounded Play / Drive Triangle inside the C-Arc -->
     <path
-        android:pathData="M21,49 L27,49"
+        android:pathData="M48.5,42.2
+            L69.5,52.6
+            C71.0,53.3 71.0,54.7 69.5,55.4
+            L48.5,65.8
+            C46.9,66.6 45.2,65.5 45.2,63.8
+            L45.2,44.2
+            C45.2,42.5 46.9,41.4 48.5,42.2 Z"
+        android:fillColor="#FFFFFF" />
+
+    <!-- Bottom-Right NS125LA Classic Coral-Red "LA" Pill Badge -->
+    <path
+        android:pathData="M58.5,64.5
+            L78.5,64.5
+            C81.8,64.5 84.5,67.2 84.5,70.5
+            L84.5,74.5
+            C84.5,77.8 81.8,80.5 78.5,80.5
+            L58.5,80.5
+            C55.2,80.5 52.5,77.8 52.5,74.5
+            L52.5,70.5
+            C52.5,67.2 55.2,64.5 58.5,64.5 Z"
+        android:fillColor="#E94545"
         android:strokeWidth="1.8"
-        android:strokeColor="#6BBEEB"
-        android:strokeLineCap="round" />
-    <path
-        android:pathData="M23,55 L28,55"
-        android:strokeWidth="1.6"
-        android:strokeColor="#9AD5F5"
-        android:strokeLineCap="round" />
+        android:strokeColor="#FFFFFF" />
 
-    <!-- Rear Wheel (outer tire + retro white rim + hub) -->
+    <!-- Retro Slightly-Italic Rounded "L" -->
     <path
-        android:pathData="M37,69m-8.2,0a8.2,8.2 0,1 1,16.4 0a8.2,8.2 0,1 1,-16.4 0"
-        android:fillColor="#2A3E59"
-        android:strokeWidth="2.0"
-        android:strokeColor="#1E3A5F" />
-    <path
-        android:pathData="M37,69m-4.2,0a4.2,4.2 0,1 1,8.4 0a4.2,4.2 0,1 1,-8.4 0"
-        android:fillColor="#FFFFFF"
-        android:strokeWidth="1.4"
-        android:strokeColor="#1E3A5F" />
-    <path
-        android:pathData="M37,69m-1.4,0a1.4,1.4 0,1 1,2.8 0a1.4,1.4 0,1 1,-2.8 0"
-        android:fillColor="#1E3A5F" />
-
-    <!-- Front Wheel (outer tire + retro white rim + hub) -->
-    <path
-        android:pathData="M71,69m-8.2,0a8.2,8.2 0,1 1,16.4 0a8.2,8.2 0,1 1,-16.4 0"
-        android:fillColor="#2A3E59"
-        android:strokeWidth="2.0"
-        android:strokeColor="#1E3A5F" />
-    <path
-        android:pathData="M71,69m-4.2,0a4.2,4.2 0,1 1,8.4 0a4.2,4.2 0,1 1,-8.4 0"
-        android:fillColor="#FFFFFF"
-        android:strokeWidth="1.4"
-        android:strokeColor="#1E3A5F" />
-    <path
-        android:pathData="M71,69m-1.4,0a1.4,1.4 0,1 1,2.8 0a1.4,1.4 0,1 1,-2.8 0"
-        android:fillColor="#1E3A5F" />
-
-    <!-- Rear grab rail (chrome-style loop) -->
-    <path
-        android:pathData="M29,49 C26,48.5 25.5,45.5 28.5,45.5 L33,45.5"
-        android:strokeWidth="2.0"
-        android:strokeColor="#1E3A5F"
+        android:pathData="M61.8,68.8 L60.2,76.2 L65.8,76.2"
+        android:strokeWidth="2.3"
+        android:strokeColor="#FFFFFF"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
 
-    <!-- Retro Round Rearview Mirror -->
+    <!-- Retro Slightly-Italic Rounded "A" -->
     <path
-        android:pathData="M64,37 L61.5,31.5"
-        android:strokeWidth="1.9"
-        android:strokeColor="#1E3A5F"
-        android:strokeLineCap="round" />
-    <path
-        android:pathData="M60.5,30m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0"
-        android:fillColor="#E0F4FF"
-        android:strokeWidth="1.9"
-        android:strokeColor="#1E3A5F" />
-
-    <!-- Front fork connecting leg shield to front hub -->
-    <path
-        android:pathData="M67.5,58 L71,69"
-        android:strokeWidth="2.4"
-        android:strokeColor="#1E3A5F"
-        android:strokeLineCap="round" />
-
-    <!-- Main Retro Scooter Body (Cream-White classic NS125LA silhouette) -->
-    <path
-        android:pathData="M30,52
-            C28.5,57 30,63.5 34,65
-            L45,65
-            C46.5,65 48,66 49,67.5
-            L61.5,67.5
-            C63.5,67.5 65,65.5 66,62.5
-            L70.5,46.5
-            C71.5,43.5 69.5,41 66.5,41
-            L63.5,41
-            L61.5,57.5
-            C61,60.5 59,62 56,62
-            L51,62
-            C50,56.5 48.5,53 45,51.5
-            Z"
-        android:fillColor="#FFFDF9"
-        android:strokeWidth="2.2"
-        android:strokeColor="#1E3A5F"
+        android:pathData="M69.2,76.2 L73.4,68.8 L76.6,76.2"
+        android:strokeWidth="2.3"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
         android:strokeLineJoin="round" />
-
-    <!-- Classic NS125LA Coral-Red Rear Side Panel Accent -->
     <path
-        android:pathData="M31.5,54.5 C34,53 42,53 46.5,55.5 C47.5,58 46.5,61 44.5,62 L33.5,62 C31,60.5 30.5,57 31.5,54.5 Z"
-        android:fillColor="#F26B6B"
-        android:strokeWidth="1.6"
-        android:strokeColor="#1E3A5F"
-        android:strokeLineJoin="round" />
-
-    <!-- Subtle anime highlight stroke on red panel -->
-    <path
-        android:pathData="M34.5,56.5 L42.5,56.5"
-        android:strokeWidth="1.5"
-        android:strokeColor="#99FFFFFF"
-        android:strokeLineCap="round" />
-
-    <!-- Retro Caramel-Brown Seat Cushion -->
-    <path
-        android:pathData="M31,51.5
-            C31,48 34,46.5 38.5,46.5
-            L47.5,46.5
-            C50.5,46.5 52,48.5 51.5,51.5
-            Z"
-        android:fillColor="#D98A5F"
-        android:strokeWidth="2.1"
-        android:strokeColor="#1E3A5F"
-        android:strokeLineJoin="round" />
-
-    <!-- Handlebar & Headlight Cowling -->
-    <path
-        android:pathData="M61.5,38.5 C61.5,36 64,35 67.5,35.5 L71.5,36.5 C73,37 73.5,39.5 72,41.5 L63.5,41.5 C62,41.5 61.5,40 61.5,38.5 Z"
-        android:fillColor="#FFFDF9"
+        android:pathData="M70.8,73.9 L75.4,73.9"
         android:strokeWidth="2.0"
-        android:strokeColor="#1E3A5F"
-        android:strokeLineJoin="round" />
-
-    <!-- Iconic NS125LA Round Retro Headlight -->
-    <path
-        android:pathData="M72.5,39.5m-3.6,0a3.6,3.6 0,1 1,7.2 0a3.6,3.6 0,1 1,-7.2 0"
-        android:fillColor="#FFF0A8"
-        android:strokeWidth="2.0"
-        android:strokeColor="#1E3A5F" />
-    <path
-        android:pathData="M73.2,38.4m-1.0,0a1.0,1.0 0,1 1,2.0 0a1.0,1.0 0,1 1,-2.0 0"
-        android:fillColor="#FFFFFF" />
-
-    <!-- Front Retro Curved Fender (Coral-Red matching side panel) -->
-    <path
-        android:pathData="M64,62.5 C66.5,57.5 74.5,57 78.5,61.5 C76,63 72,62.5 67.5,63.2 Z"
-        android:fillColor="#F26B6B"
-        android:strokeWidth="1.9"
-        android:strokeColor="#1E3A5F"
-        android:strokeLineJoin="round" />
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
 </vector>

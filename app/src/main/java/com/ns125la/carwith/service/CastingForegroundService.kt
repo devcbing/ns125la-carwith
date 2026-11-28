@@ -14,14 +14,18 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.ns125la.carwith.R
 import com.ns125la.carwith.display.VirtualDisplayManager
+import com.ns125la.carwith.encoder.GlSurfaceScaler
 import com.ns125la.carwith.encoder.H264SurfaceEncoder
 import com.ns125la.carwith.network.P2pConnectionManager
 import com.ns125la.carwith.protocol.CarbitServer
 import com.ns125la.carwith.ui.MainActivity
+import android.view.Surface
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 import java.text.SimpleDateFormat
@@ -34,7 +38,8 @@ class CastingForegroundService : Service() {
         IDLE,
         CONNECTING,
         READY,
-        STREAMING
+        STREAMING,
+        ERROR
     }
 
     inner class LocalBinder : Binder() {
@@ -46,17 +51,20 @@ class CastingForegroundService : Service() {
 
     private lateinit var p2pManager: P2pConnectionManager
     private lateinit var displayManager: VirtualDisplayManager
+    private var surfaceScaler: GlSurfaceScaler? = null
+    private var previewSurface: Surface? = null
     private var encoder: H264SurfaceEncoder? = null
     private var server: CarbitServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var connectTimeoutJob: Job? = null
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val logListeners = mutableSetOf<(String) -> Unit>()
-    var framePreviewListener: ((ByteArray) -> Unit)? = null
     var stateListener: ((CastState) -> Unit)? = null
+    var errorListener: ((String) -> Unit)? = null
     var displaySizeListener: ((width: Int, height: Int, isPortrait: Boolean) -> Unit)? = null
 
     var castState: CastState = CastState.IDLE
@@ -68,13 +76,13 @@ class CastingForegroundService : Service() {
     private var currentFps: Int = 30
     private var currentBitRate: Int = 3_000_000
 
-    var isPortraitMode: Boolean = false
+    var isPortraitMode: Boolean = true
         private set
 
-    var currentWidth: Int = 800
+    var currentWidth: Int = PORTRAIT_WIDTH
         private set
 
-    var currentHeight: Int = 480
+    var currentHeight: Int = PORTRAIT_HEIGHT
         private set
 
     val isVirtualDisplayActive: Boolean
@@ -118,6 +126,11 @@ class CastingForegroundService : Service() {
         emitLog(msg)
     }
 
+    fun setPreviewSurface(surface: Surface?) {
+        previewSurface = surface
+        surfaceScaler?.setPreviewSurface(surface)
+    }
+
     fun startCasting(
         dashboardIp: String = "192.168.13.1",
         ssid: String = "",
@@ -128,6 +141,7 @@ class CastingForegroundService : Service() {
         }
         acquireWakeLock()
         updateState(CastState.CONNECTING)
+        startConnectTimeout()
 
         val existingAddr = p2pManager.findLocalP2pAddress()
         if (existingAddr != null) {
@@ -143,13 +157,16 @@ class CastingForegroundService : Service() {
                 onConnected = { network, localAddr, gwIp ->
                     val targetIp = dashboardIp.ifBlank { gwIp }
                     serviceScope.launch {
-                        startServerAndEncoder(localAddr, targetIp, network)
+                        if (castState == CastState.CONNECTING || castState == CastState.READY) {
+                            startServerAndEncoder(localAddr, targetIp, network)
+                        }
                     }
                 },
                 onFailed = { err ->
                     emitLog(err)
-                    releaseWakeLock()
-                    updateState(CastState.IDLE)
+                    serviceScope.launch {
+                        failCastingWithNotice("未找到车辆设备，请启动车辆后重试")
+                    }
                 }
             )
             return
@@ -161,6 +178,28 @@ class CastingForegroundService : Service() {
             dashboardIp,
             p2pManager.findWifiOrP2pNetwork()
         )
+    }
+
+    private fun startConnectTimeout() {
+        connectTimeoutJob?.cancel()
+        connectTimeoutJob = serviceScope.launch {
+            delay(CONNECT_TIMEOUT_MS)
+            if (castState == CastState.CONNECTING || castState == CastState.READY) {
+                emitLog("搜索设备超时 (10s)，已自动停止投屏")
+                failCastingWithNotice("未找到车辆设备，请启动车辆后重试")
+            }
+        }
+    }
+
+    private fun failCastingWithNotice(message: String) {
+        connectTimeoutJob?.cancel()
+        connectTimeoutJob = null
+        server?.stop()
+        server = null
+        p2pManager.disconnectDirectAp()
+        releaseWakeLock()
+        updateState(CastState.ERROR)
+        errorListener?.invoke(message)
     }
 
     private fun startServerAndEncoder(
@@ -189,6 +228,8 @@ class CastingForegroundService : Service() {
             onStreamingChanged = { streaming ->
                 serviceScope.launch {
                     if (streaming) {
+                        connectTimeoutJob?.cancel()
+                        connectTimeoutJob = null
                         updateState(CastState.STREAMING)
                     } else if (server != null) {
                         updateState(CastState.READY)
@@ -241,9 +282,15 @@ class CastingForegroundService : Service() {
     }
 
     private fun computeTargetSize(baseW: Int, baseH: Int, portrait: Boolean): Pair<Int, Int> {
-        val longSide = maxOf(baseW, baseH)
-        val shortSide = minOf(baseW, baseH)
-        return if (portrait) shortSide to longSide else longSide to shortSide
+        if (portrait) {
+            // Native phone-grade HD portrait (960x1840 @ 400dpi -> 384x736dp)
+            return PORTRAIT_WIDTH to PORTRAIT_HEIGHT
+        }
+        // Render landscape at 2x dashboard resolution (1600x960 @ 400dpi -> 640x384dp)
+        // so DPI stays identical across portrait/landscape, then GPU-downsample 2x SSAA to 800x480.
+        val longSide = maxOf(baseW, baseH) * LANDSCAPE_RENDER_SCALE
+        val shortSide = minOf(baseW, baseH) * LANDSCAPE_RENDER_SCALE
+        return longSide to shortSide
     }
 
     private fun reconfigureEncoderAndDisplay(
@@ -255,31 +302,53 @@ class CastingForegroundService : Service() {
     ) {
         currentWidth = width
         currentHeight = height
-        val oldEncoder = encoder
-        val enc = H264SurfaceEncoder(width, height, fps, bitRate) { nal, ts ->
-            if (!isPortraitMode) {
-                server?.enqueueH264Frame(nal, ts)
-            }
-            framePreviewListener?.invoke(nal)
+        val effectiveDpi = UNIFIED_DPI
+
+        val scaler = surfaceScaler ?: GlSurfaceScaler(width, height).also {
+            surfaceScaler = it
+            it.setPreviewSurface(previewSurface)
         }
-        enc.start()
-        val surface = enc.inputSurface
-        if (surface == null) {
-            enc.stop()
-            return
+        scaler.updateInputSize(width, height)
+        val scalerInputSurface = scaler.inputSurface ?: return
+
+        val oldEncoder = encoder
+        if (!isPortraitMode) {
+            val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
+            val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
+            val enc = H264SurfaceEncoder(encW, encH, fps, bitRate) { nal, ts ->
+                if (!isPortraitMode) {
+                    server?.enqueueH264Frame(nal, ts)
+                }
+            }
+            enc.start()
+            val encSurface = enc.inputSurface
+            if (encSurface != null) {
+                scaler.setEncoderSurface(encSurface)
+                encoder = enc
+            } else {
+                enc.stop()
+                scaler.setEncoderSurface(null)
+                encoder = null
+            }
+        } else {
+            scaler.setEncoderSurface(null)
+            encoder = null
         }
 
         val dispId = if (keepDisplay && displayManager.displayId > 0) {
-            displayManager.resizeOrCreateDisplay(width, height, 160, surface)
+            displayManager.resizeOrCreateDisplay(width, height, effectiveDpi, scalerInputSurface)
         } else {
-            displayManager.createDisplay(width, height, 160, surface)
+            displayManager.createDisplay(width, height, effectiveDpi, scalerInputSurface)
         }
-        encoder = enc
-        // Stop old encoder after swapping VirtualDisplay surface so there is no dead surface glitch
+        // Stop old encoder only after GlSurfaceScaler has detached its EGLSurface
         oldEncoder?.stop()
 
-        emitLog("VirtualDisplay 就绪 (id=$dispId, ${width}x${height}@${fps}fps)")
+        emitLog("VirtualDisplay 就绪 (id=$dispId, ${width}x${height}@${fps}fps, dpi=$effectiveDpi)")
         displaySizeListener?.invoke(currentWidth, currentHeight, isPortraitMode)
+    }
+
+    fun injectMotionEvent(event: android.view.MotionEvent, viewWidth: Float, viewHeight: Float): Boolean {
+        return displayManager.injectMotionEvent(event, viewWidth, viewHeight, currentWidth, currentHeight)
     }
 
     fun injectTap(x: Float, y: Float) {
@@ -304,12 +373,19 @@ class CastingForegroundService : Service() {
         return ok
     }
 
-    fun stopCasting() {
+    fun isShizukuReady(): Boolean = displayManager.isShizukuReady()
+
+    fun stopCasting(blocking: Boolean = false) {
+        connectTimeoutJob?.cancel()
+        connectTimeoutJob = null
         server?.stop()
         server = null
+        surfaceScaler?.setEncoderSurface(null)
         encoder?.stop()
         encoder = null
-        displayManager.release()
+        displayManager.release(blocking = blocking)
+        surfaceScaler?.release()
+        surfaceScaler = null
         p2pManager.disconnectDirectAp()
         releaseWakeLock()
         updateState(CastState.IDLE)
@@ -342,9 +418,10 @@ class CastingForegroundService : Service() {
         castState = newState
         val notifText = when (newState) {
             CastState.IDLE -> "待命中 · 准备连接 NS125LA"
-            CastState.CONNECTING -> "正在直连车机热点…"
+            CastState.CONNECTING -> "正在搜索并连接车机…"
             CastState.READY -> "协议服务运行中 · 等待仪表拉流"
             CastState.STREAMING -> "正在向 NS125LA 仪表投屏导航"
+            CastState.ERROR -> "未找到车辆设备 · 请启动车辆后重试"
         }
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
@@ -395,8 +472,18 @@ class CastingForegroundService : Service() {
             .build()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // If user swipes the app away while not actively casting, clean up the
+        // pre-created VirtualDisplay synchronously so Amap does not jump to main screen.
+        if (castState == CastState.IDLE || castState == CastState.ERROR) {
+            stopCasting(blocking = true)
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
-        stopCasting()
+        stopCasting(blocking = true)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -405,6 +492,14 @@ class CastingForegroundService : Service() {
         private const val CHANNEL_ID = "ns125la_cast"
         private const val NOTIFICATION_ID = 1001
         private const val MAX_LOG_LINES = 500
+        private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+
+        private const val PORTRAIT_WIDTH = 960
+        private const val PORTRAIT_HEIGHT = 1840
+        private const val LANDSCAPE_RENDER_SCALE = 2
+        // Must stay identical across portrait/landscape so VirtualDisplay.resize()
+        // never triggers CONFIG_DENSITY (which recreates Amap's Activity and aborts navigation).
+        private const val UNIFIED_DPI = 400
     }
 }

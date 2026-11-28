@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Outer soft icy-blue halo ring (replaces muddy dark drop shadow) -->
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#267CCBF5" />
+            <corners android:radius="26dp" />
+        </shape>
+    </item>
+    <!-- Crisp pearlescent white glass bezel frame -->
+    <item
+        android:bottom="2.5dp"
+        android:left="2.5dp"
+        android:right="2.5dp"
+        android:top="2.5dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="135"
+                android:endColor="#F0F8FF"
+                android:startColor="#FFFFFF"
+                android:type="linear" />
+            <corners android:radius="23.5dp" />
+            <stroke
+                android:width="1.2dp"
+                android:color="#D4E8F8" />
+        </shape>
+    </item>
+</layer-list>

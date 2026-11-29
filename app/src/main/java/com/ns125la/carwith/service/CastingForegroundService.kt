@@ -28,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -111,6 +112,8 @@ class CastingForegroundService : Service() {
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("待命中 · 准备连接 NS125LA"))
         DashboardNotificationListener.NotificationBridge.register { payload ->
+            // Only overlay & forward real notifications while actively streaming to the dashboard
+            if (castState != CastState.STREAMING) return@register
             val isCall = payload.appName.contains("来电") || payload.appName.contains("通话")
             val hhmm = payload.dateTime.takeLast(8).take(5)
             showBannerOnStream(
@@ -432,6 +435,7 @@ class CastingForegroundService : Service() {
         }
 
         server?.stop()
+        val peerConnectedLogged = AtomicBoolean(false)
         val newServer = CarbitServer(
             scope = serviceScope,
             onNegotiatedSize = { width, height, fps, bitRate ->
@@ -445,8 +449,10 @@ class CastingForegroundService : Service() {
                 }
             },
             onPeerConnected = {
-                serviceScope.launch {
-                    emitLog(if (isPreConnect) "预连成功！仪表通道就绪，点开始投屏即可秒出画面" else "已发现并连接车辆设备")
+                if (peerConnectedLogged.compareAndSet(false, true)) {
+                    serviceScope.launch {
+                        emitLog(if (isPreConnect) "预连成功！仪表通道就绪，点开始投屏即可秒出画面" else "已发现并连接车辆设备")
+                    }
                 }
             },
             onStreamingChanged = { streaming ->
@@ -546,6 +552,10 @@ class CastingForegroundService : Service() {
         val scaler = surfaceScaler ?: GlSurfaceScaler(width, height).also {
             surfaceScaler = it
             it.setPreviewSurface(previewSurface)
+            it.encoderBackpressureCheck = {
+                val s = server
+                s != null && s.isStreaming && s.pendingFrameCount() >= ENCODER_BACKPRESSURE_THRESHOLD
+            }
         }
         scaler.updateInputSize(width, height)
         scaler.setTargetEncoderFps(fps)
@@ -749,6 +759,7 @@ class CastingForegroundService : Service() {
         private const val CHANNEL_ID = "ns125la_cast"
         private const val NOTIFICATION_ID = 1001
         private const val MAX_LOG_LINES = 500
+        private const val ENCODER_BACKPRESSURE_THRESHOLD = 3
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
 
         private const val PORTRAIT_WIDTH = 960

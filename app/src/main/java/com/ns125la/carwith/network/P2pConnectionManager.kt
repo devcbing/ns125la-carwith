@@ -48,6 +48,7 @@ class P2pConnectionManager(
     private var p2pReceiver: BroadcastReceiver? = null
     private var p2pTimeoutRunnable: Runnable? = null
     private var p2pPollRunnable: Runnable? = null
+    private var p2pRescanRunnable: Runnable? = null
     private var p2pAttemptId = 0
 
     fun init() {
@@ -212,7 +213,16 @@ class P2pConnectionManager(
             }
             mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    // Wait for WIFI_P2P_PEERS_CHANGED_ACTION
+                    // Dashboard BLE often wakes a few seconds before its Wi-Fi Direct beacon;
+                    // re-kick discovery once mid-window so first pre-connect succeeds cleanly.
+                    if (timeoutMs >= 7_000L) {
+                        val rescan = Runnable {
+                            if (finished || connectRequested || attempt != p2pAttemptId) return@Runnable
+                            runCatching { mgr.discoverPeers(ch, null) }
+                        }
+                        p2pRescanRunnable = rescan
+                        mainHandler.postDelayed(rescan, 4_500L)
+                    }
                 }
 
                 override fun onFailure(reason: Int) {
@@ -238,6 +248,8 @@ class P2pConnectionManager(
         p2pTimeoutRunnable = null
         p2pPollRunnable?.let { mainHandler.removeCallbacks(it) }
         p2pPollRunnable = null
+        p2pRescanRunnable?.let { mainHandler.removeCallbacks(it) }
+        p2pRescanRunnable = null
         p2pReceiver?.let {
             runCatching { context.unregisterReceiver(it) }
         }

@@ -73,6 +73,8 @@ class CarbitServer(
     @Volatile
     private var lastDropLogMs = 0L
 
+    fun pendingFrameCount(): Int = frameQueue.size
+
     fun enqueueH264Frame(nalBytes: ByteArray, timestampMs: Long, isKeyFrame: Boolean) {
         if (!isStreaming) return
 
@@ -346,6 +348,13 @@ class CarbitServer(
                         onLog("PXC ack 0x000103E1 (sn=$sn) -> 立即回复 SN 校验通过以消除 10s 等待")
                         sendCheckSnResult(sn)
                     }
+                    CMD_C2P_QUERY_TIME -> {
+                        val timeBytes = buildQueryTimeReply()
+                        synchronized(pxcWriteLock) {
+                            CmdBaseHead(CMD_C2P_QUERY_TIME + 1, timeBytes).writeTo(output)
+                        }
+                        onLog("PXC ack 0x00010451 (已同步手机时间至仪表)")
+                    }
                     CMD_C2P_REQUEST_PHONE_NOTIFY -> {
                         val enabled = runCatching {
                             JSONObject(String(cmd.payload, StandardCharsets.UTF_8)).optInt("enabled", 0) == 1
@@ -415,7 +424,9 @@ class CarbitServer(
                         val cfg = RvProtocol.ReqConfigCapture.parse(payload)
                         val width = if (cfg.realDeviceWidth > 0) cfg.realDeviceWidth.toInt() else 800
                         val height = if (cfg.realDeviceHeight > 0) cfg.realDeviceHeight.toInt() else 480
-                        val fps = if (cfg.wantFps in 10..60) cfg.wantFps else 30
+                        // NS125LA reports rawWantFps=0 in NormalMode (pull-per-frame ~22-25fps);
+                        // default to 24fps instead of 30fps to match dashboard pace & cut heat/drops.
+                        val fps = if (cfg.wantFps in 10..60) cfg.wantFps else DEFAULT_NORMAL_MODE_FPS
                         val bitRate = if (cfg.bitRate > 100_000) cfg.bitRate else 3_000_000
                         isMovieMode = false
                         onLog(
@@ -432,6 +443,7 @@ class CarbitServer(
                         ).toByteArray()
                         output.write(RvProtocol.buildCtrlPacket(RvProtocol.RLY_RV_CONFIG_CAPTURE, req.cmdToken, rly))
                         output.flush()
+                        sendSwitchFront()
                     }
                     RvProtocol.REQ_CONFIG_CAPTURE_EXTEND -> {
                         val reqStr = String(payload, StandardCharsets.UTF_8)
@@ -613,7 +625,7 @@ class CarbitServer(
         val json = buildString {
             append("{\"isOk\":true,\"errCode\":0,\"errMsg\":\"\",")
             append("\"id\":\"").append(escapeJson(sn)).append("\",")
-            append("\"client_set\":\"\"}")
+            append("\"client_set\":\"easy_conn\"}")
         }
         val payload = json.toByteArray(StandardCharsets.UTF_8)
         scope.launch(Dispatchers.IO) {
@@ -625,6 +637,25 @@ class CarbitServer(
                 onLog("PXC sent 0x000201C0 (CHECK_SN_RESULT isOk=true)")
             } catch (e: Exception) {
                 onLog("PXC send CHECK_SN_RESULT 失败: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Sends ECP_P2C_SWITCH_FRONT (0x000201D0) on the 10922 P2C channel to nudge the dashboard
+     * into foreground mirror view immediately after ConfigCapture.
+     */
+    private fun sendSwitchFront() {
+        val out = synchronized(pxcWriteLock) { activePxcOutput } ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                synchronized(pxcWriteLock) {
+                    if (activePxcOutput !== out) return@launch
+                    CmdBaseHead(CMD_P2C_SWITCH_FRONT).writeTo(out)
+                }
+                onLog("PXC sent 0x000201D0 (SWITCH_FRONT)")
+            } catch (e: Exception) {
+                onLog("PXC send SWITCH_FRONT 失败: ${e.message}")
             }
         }
     }
@@ -677,12 +708,37 @@ class CarbitServer(
         private const val TAG = "CarbitServer"
         private const val CMD_PXC_P2C_CHANNEL_INIT = 0x00020000
         private const val CMD_C2P_CHECK_SN = 0x000103E0
+        private const val CMD_C2P_QUERY_TIME = 0x00010450
         private const val CMD_P2C_CHECK_SN_RESULT = 0x000201C0
+        private const val CMD_P2C_SWITCH_FRONT = 0x000201D0
         private const val CMD_PXC_UNSUPPORT = 0x80000010.toInt()
         const val CMD_C2P_REQUEST_PHONE_NOTIFY = 0x00010740
         const val CMD_P2C_PHONE_NOTIFICATION_MESSAGE = 0x00020420
-        private const val MAX_QUEUE_FRAMES = 3
+        private const val DEFAULT_NORMAL_MODE_FPS = 24
+        private const val MAX_QUEUE_FRAMES = 6
         private const val FRAME_POLL_TIMEOUT_MS = 15L
+
+        /**
+         * Builds the UTF-8 JSON payload for ECP_C2P_QUERY_TIME reply (0x00010451),
+         * matching OEM Carman SDK so the dashboard syncs phone clock & timezone accurately.
+         */
+        fun buildQueryTimeReply(
+            nowUtcMs: Long = System.currentTimeMillis(),
+            timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+        ): ByteArray {
+            val localOffsetMs = nowUtcMs + timeZone.getOffset(nowUtcMs)
+            val fmt = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss:SSS", java.util.Locale.US).apply {
+                this.timeZone = timeZone
+            }
+            val dateTime = fmt.format(java.util.Date(nowUtcMs))
+            val json = buildString {
+                append("{\"time\":").append(nowUtcMs)
+                append(",\"currentTime\":").append(localOffsetMs)
+                append(",\"currentTimeZone\":\"").append(escapeJson(timeZone.id)).append("\"")
+                append(",\"dateTime\":\"").append(escapeJson(dateTime)).append("\"}")
+            }
+            return json.toByteArray(StandardCharsets.UTF_8)
+        }
 
         /**
          * Builds the binary + UTF-8 JSON payload for ECP_P2C_PHONE_NOTIFICATION_MESSAGE (0x00020420):

@@ -79,6 +79,14 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     private var lastEncoderDrawNs: Long = 0L
     private var lastEncoderPtsNs: Long = 0L
 
+    /**
+     * Optional backpressure predicate evaluated before drawing to the H.264 encoder surface.
+     * Returning true skips feeding the encoder (without breaking H.264 reference frames or
+     * triggering IDR storms) while still refreshing the local phone preview.
+     */
+    @Volatile
+    var encoderBackpressureCheck: (() -> Boolean)? = null
+
     private var surfaceTexture: SurfaceTexture? = null
     var inputSurface: Surface? = null
         private set
@@ -370,8 +378,10 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             val nowNs = System.nanoTime()
             val elapsedNs = nowNs - lastEncoderDrawNs
-            // Allow 2ms jitter tolerance so 30fps content isn't accidentally skipped
-            if (lastEncoderDrawNs == 0L || elapsedNs >= minEncoderFrameIntervalNs - 2_000_000L) {
+            val underBackpressure = encoderBackpressureCheck?.invoke() == true
+            // Allow 2ms jitter tolerance so target-fps content isn't accidentally skipped;
+            // skip pre-encode when dashboard pull queue is backed up to avoid H.264 IDR storms.
+            if (!underBackpressure && (lastEncoderDrawNs == 0L || elapsedNs >= minEncoderFrameIntervalNs - 2_000_000L)) {
                 val ptsNs = maxOf(if (ts > 0L) ts else nowNs, lastEncoderPtsNs + 1_000_000L)
                 if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
                     lastEncoderDrawNs = nowNs

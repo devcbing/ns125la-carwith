@@ -2,6 +2,7 @@ package com.ns125la.carwith.protocol
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
@@ -129,5 +130,18 @@ class ProtocolUnitTest {
         cipher.init(javax.crypto.Cipher.DECRYPT_MODE, pubKey)
         val dec = String(cipher.doFinal(java.util.Base64.getDecoder().decode(enc)), StandardCharsets.UTF_8)
         assertEquals(huid, dec)
+    }
+
+    @Test
+    fun carbitServer_queryTimeReply_formatsClockAndTimezone() {
+        val tz = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        // 2026-11-29 03:16:37.415 UTC == 2026-11-29 11:16:37.415 Asia/Shanghai
+        val utcMs = 1795922197415L
+        val payload = CarbitServer.buildQueryTimeReply(nowUtcMs = utcMs, timeZone = tz)
+        val json = String(payload, StandardCharsets.UTF_8)
+        assertTrue(json.contains("\"time\":$utcMs"))
+        assertTrue(json.contains("\"currentTime\":${utcMs + 8 * 3600 * 1000L}"))
+        assertTrue(json.contains("\"currentTimeZone\":\"Asia/Shanghai\""))
+        assertTrue(json.contains("\"dateTime\":\"29.11.2026 11:16:37:415\""))
     }
 }

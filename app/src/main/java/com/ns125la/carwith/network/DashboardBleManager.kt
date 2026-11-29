@@ -154,15 +154,19 @@ class DashboardBleManager(
         val name = (record.deviceName ?: runCatching { device.name }.getOrNull()).orEmpty().trim()
         val serviceUuids = record.serviceUuids?.map { it.uuid } ?: emptyList()
 
-        // Check manufacturer data for Carbit- prefix
+        // Check manufacturer data for Carbit- prefix or NS125LA OEM mfg ID (0x0DDD)
         var manufacturerAsciiName: String? = null
         var manufacturerHex: String? = null
+        var hasNs125LaMfgId = false
         val mfg = record.manufacturerSpecificData
         if (mfg != null && mfg.size() > 0) {
             val sb = StringBuilder()
             for (i in 0 until mfg.size()) {
                 val key = mfg.keyAt(i)
                 val bytes = mfg.valueAt(i) ?: continue
+                if (key == MFG_ID_NS125LA_HUD) {
+                    hasNs125LaMfgId = true
+                }
                 if (sb.isNotEmpty()) sb.append(';')
                 sb.append(String.format("0x%04X:", key))
                 sb.append(bytes.joinToString("") { "%02X".format(it) })
@@ -175,8 +179,13 @@ class DashboardBleManager(
             if (sb.isNotEmpty()) manufacturerHex = sb.toString()
         }
 
-        val matchedBy = matchDashboardReason(name, serviceUuids, manufacturerAsciiName, ssidSuffixHint)
-            ?: return
+        val matchedBy = matchDashboardReason(
+            name = name,
+            serviceUuids = serviceUuids,
+            mfgCarbitName = manufacturerAsciiName,
+            hasNs125LaMfgId = hasNs125LaMfgId,
+            ssidSuffixHint = ssidSuffixHint
+        ) ?: return
 
         val displayName = manufacturerAsciiName ?: name.ifBlank { "NS125LA-BLE" }
         val info = DetectedDashboard(
@@ -206,6 +215,7 @@ class DashboardBleManager(
         name: String,
         serviceUuids: List<UUID>,
         mfgCarbitName: String?,
+        hasNs125LaMfgId: Boolean,
         ssidSuffixHint: String
     ): String? {
         if (serviceUuids.any { it == UUID_HUD_SERVICE_PRIMARY }) {
@@ -219,7 +229,8 @@ class DashboardBleManager(
             if (ssidSuffixHint.length >= 4 && upper.contains(ssidSuffixHint)) {
                 return "NAME_SSID_HINT"
             }
-            if (upper.startsWith("CARBIT-") ||
+            if (upper.startsWith("LA-BLE") ||
+                upper.startsWith("CARBIT-") ||
                 upper.startsWith("DIRECT-LA-") ||
                 upper.contains("NS125") ||
                 upper.contains("C34M") ||
@@ -228,6 +239,10 @@ class DashboardBleManager(
             ) {
                 return "NAME_KEYWORD"
             }
+        }
+        // Real-vehicle NS125LA BLE signature: mfg=0x0DDD + HID service 00001812
+        if (hasNs125LaMfgId && serviceUuids.any { it == UUID_HID_SERVICE }) {
+            return "NS125LA_MFG_0DDD"
         }
         return null
     }
@@ -241,7 +256,10 @@ class DashboardBleManager(
             UUID.fromString("0000b363-d6d8-c7ec-bdf0-eab1bfc6bcbc")
         val UUID_HUD_CHAR_V2_NOTIFY: UUID =
             UUID.fromString("0000b364-d6d8-c7ec-bdf0-eab1bfc6bcbc")
+        val UUID_HID_SERVICE: UUID =
+            UUID.fromString("00001812-0000-1000-8000-00805f9b34fb")
 
+        private const val MFG_ID_NS125LA_HUD = 0x0DDD
         private const val TRIGGER_COOLDOWN_MS = 12_000L
     }
 }

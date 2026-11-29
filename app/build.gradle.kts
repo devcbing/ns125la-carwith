@@ -11,8 +11,8 @@ android {
         applicationId = "com.ns125la.carwith"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.3.0"
+        versionCode = 6
+        versionName = "0.3.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -52,6 +52,9 @@ dependencies {
 
     // JmDNS for _EasyConn._tcp.local. discovery
     implementation("org.jmdns:jmdns:3.5.9")
+
+    // Offline QR code scanner (no Google Play Services required)
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     testImplementation("junit:junit:4.13.2")
 }

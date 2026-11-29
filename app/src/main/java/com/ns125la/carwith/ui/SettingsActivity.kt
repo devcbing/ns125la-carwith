@@ -17,10 +17,14 @@ import android.provider.Settings
 import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
+import com.ns125la.carwith.config.WifiQrParser
 import com.ns125la.carwith.databinding.ActivitySettingsBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.service.CastingForegroundService
@@ -46,6 +50,21 @@ class SettingsActivity : AppCompatActivity() {
     ) { results ->
         castService?.appendExternalLog("手动申请权限结果: $results")
         Toast.makeText(this, "权限请求完成", Toast.LENGTH_SHORT).show()
+    }
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchWifiQrScanner()
+        } else {
+            Toast.makeText(this, "需要相机权限才能扫描仪表 Wi-Fi 二维码", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@registerForActivityResult
+        handleScannedWifiQr(raw)
     }
 
     private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
@@ -122,6 +141,16 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun setupClicks() {
         binding.btnBack.setOnClickListener { finish() }
+
+        binding.btnScanWifiQr.setOnClickListener {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                launchWifiQrScanner()
+            } else {
+                cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
 
         binding.btnSaveConfig.setOnClickListener {
             prefs.dashboardIp = binding.etDashboardIp.text?.toString().orEmpty()
@@ -301,6 +330,54 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
         castService?.appendExternalLog("已请求忽略电池优化（后台保活）")
+    }
+
+    private fun launchWifiQrScanner() {
+        val options = ScanOptions().apply {
+            setCaptureActivity(QrScanActivity::class.java)
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("请对准仪表上的 Wi-Fi 二维码")
+            setBeepEnabled(true)
+            setOrientationLocked(true)
+            setBarcodeImageEnabled(false)
+        }
+        qrScanLauncher.launch(options)
+    }
+
+    private fun handleScannedWifiQr(raw: String) {
+        val parsed = WifiQrParser.parse(raw)
+        if (parsed == null) {
+            castService?.appendExternalLog("扫码未能识别 Wi-Fi 信息，原始内容: $raw")
+            AlertDialog.Builder(this)
+                .setTitle("未识别到 Wi-Fi 信息")
+                .setMessage("扫描到的内容：\n$raw\n\n未匹配到标准 Wi-Fi / 车机热点格式。")
+                .setPositiveButton("复制内容") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Scanned QR", raw))
+                    Toast.makeText(this, "已复制扫码内容", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("关闭", null)
+                .show()
+            return
+        }
+
+        prefs.ssid = parsed.ssid
+        parsed.passphrase?.let { prefs.passphrase = it }
+        parsed.dashboardIp?.let { prefs.dashboardIp = it }
+        loadSavedConfig()
+
+        if (prefs.autoPreConnect) {
+            castService?.stopBleAutoPreConnect()
+            castService?.startBleAutoPreConnect()
+        }
+
+        val summary = buildString {
+            append("SSID=").append(prefs.ssid)
+            if (parsed.passphrase != null) append(", 密码已更新")
+            if (parsed.dashboardIp != null) append(", IP=").append(prefs.dashboardIp)
+        }
+        castService?.appendExternalLog("扫码已覆盖车机 Wi-Fi 配置: $summary")
+        Toast.makeText(this, "已扫码覆盖 Wi-Fi：${prefs.ssid}", Toast.LENGTH_LONG).show()
     }
 
     private fun appendLogLine(line: String) {

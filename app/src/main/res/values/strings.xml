@@ -10,6 +10,7 @@
 
     <string name="action_start_cast">开始投屏</string>
     <string name="action_stop_cast">停止投屏</string>
+    <string name="action_scan_connect">扫码连接</string>
     <string name="action_launch_amap">启动高德</string>
     <string name="action_switch_portrait">切竖屏操作</string>
     <string name="action_switch_landscape">切横屏投屏</string>

@@ -5,6 +5,8 @@ import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -28,8 +30,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
+import com.ns125la.carwith.config.WifiQrParser
 import com.ns125la.carwith.databinding.ActivityMainBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.service.CastingForegroundService
@@ -56,6 +61,21 @@ class MainActivity : AppCompatActivity() {
         castService?.appendExternalLog("权限结果: $results")
         renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
         castService?.startBleAutoPreConnect()
+    }
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchWifiQrScanner()
+        } else {
+            Toast.makeText(this, "需要相机权限才能扫码连接仪表", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@registerForActivityResult
+        handleScannedWifiAndConnect(raw)
     }
 
     private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
@@ -159,6 +179,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClicks() {
+        binding.btnScanConnect.setOnClickListener {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                launchWifiQrScanner()
+            } else {
+                cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
+
         binding.btnSettings.setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
@@ -467,6 +497,63 @@ class MainActivity : AppCompatActivity() {
     private fun updatePlaceholderVisibility() {
         val active = castService?.isVirtualDisplayActive == true
         binding.layoutPreviewPlaceholder.visibility = if (active) View.GONE else View.VISIBLE
+    }
+
+    private fun launchWifiQrScanner() {
+        val options = ScanOptions().apply {
+            setCaptureActivity(QrScanActivity::class.java)
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("请对准仪表 Wi-Fi 二维码，扫完即自动保存并连接")
+            setBeepEnabled(true)
+            setOrientationLocked(true)
+            setBarcodeImageEnabled(false)
+        }
+        qrScanLauncher.launch(options)
+    }
+
+    private fun handleScannedWifiAndConnect(raw: String) {
+        val parsed = WifiQrParser.parse(raw)
+        if (parsed == null) {
+            castService?.appendExternalLog("首页扫码未能识别 Wi-Fi 信息，原始内容: $raw")
+            MaterialAlertDialogBuilder(this)
+                .setTitle("未识别到 Wi-Fi 信息")
+                .setMessage("扫描到的内容：\n$raw\n\n未匹配到标准 Wi-Fi / 车机热点格式。")
+                .setPositiveButton("复制内容") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Scanned QR", raw))
+                    Toast.makeText(this, "已复制扫码内容", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("关闭", null)
+                .show()
+            return
+        }
+
+        // Persist as the new default dashboard Wi-Fi config for future launches
+        prefs.ssid = parsed.ssid
+        parsed.passphrase?.let { prefs.passphrase = it }
+        parsed.dashboardIp?.let { prefs.dashboardIp = it }
+
+        val svc = castService
+        val summary = buildString {
+            append("SSID=").append(prefs.ssid)
+            if (parsed.passphrase != null) append(", 密码已更新")
+            if (parsed.dashboardIp != null) append(", IP=").append(prefs.dashboardIp)
+        }
+        svc?.appendExternalLog("首页扫码已覆盖默认 Wi-Fi 配置并触发连接: $summary")
+        Toast.makeText(this, "已保存并连接：${prefs.ssid}", Toast.LENGTH_LONG).show()
+
+        if (svc != null) {
+            if (svc.castState == CastingForegroundService.CastState.CONNECTING ||
+                svc.castState == CastingForegroundService.CastState.READY ||
+                svc.castState == CastingForegroundService.CastState.STREAMING
+            ) {
+                svc.stopCasting()
+            }
+            svc.startCasting(prefs.dashboardIp, prefs.ssid, prefs.passphrase)
+            if (!svc.isVirtualDisplayActive && svc.isShizukuReady()) {
+                svc.launchAmapOnVirtualDisplay()
+            }
+        }
     }
 
     private fun requestNeededPermissions() {

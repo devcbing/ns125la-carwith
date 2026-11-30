@@ -49,12 +49,20 @@ class SettingsActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         castService?.appendExternalLog("手动申请权限结果: $results")
-        Toast.makeText(this, "权限请求完成", Toast.LENGTH_SHORT).show()
+        updateAllPermissionStates()
+        val anyDenied = results.values.any { !it }
+        if (anyDenied) {
+            Toast.makeText(this, "部分权限未授予，可在系统应用设置中手动开启", Toast.LENGTH_LONG).show()
+        } else {
+            castService?.startBleAutoPreConnect()
+            Toast.makeText(this, "权限已授予", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private val cameraPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        updateAllPermissionStates()
         if (granted) {
             launchWifiQrScanner()
         } else {
@@ -84,12 +92,6 @@ class SettingsActivity : AppCompatActivity() {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as CastingForegroundService.LocalBinder
             castService = binder.getService().apply {
-                val logDir = getLogDirectoryPath()
-                binding.tvLogPath.text = if (logDir.isNotEmpty()) {
-                    "本地持久化目录：$logDir"
-                } else {
-                    "本地持久化日志已启用"
-                }
                 binding.tvLog.text = getLogSnapshot().let {
                     if (it.isEmpty()) "暂无日志" else "$it\n"
                 }
@@ -113,26 +115,38 @@ class SettingsActivity : AppCompatActivity() {
         runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermListener) }
 
         loadSavedConfig()
-        updateShizukuUi()
-        updateBatteryOptUi()
-        updateNotifyAccessUi()
+        updateAllPermissionStates()
         setupClicks()
 
         val svcIntent = Intent(this, CastingForegroundService::class.java)
         bindService(svcIntent, serviceConn, Context.BIND_AUTO_CREATE)
+
+        if (intent.getBooleanExtra(EXTRA_GUIDE_SHIZUKU, false) && !displayHelper.isShizukuReady()) {
+            binding.root.post {
+                if (!isFinishing && !displayHelper.isShizukuReady()) {
+                    showShizukuGuideDialog()
+                }
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        updateShizukuUi()
-        updateBatteryOptUi()
-        updateNotifyAccessUi()
+        loadSavedConfig()
+        updateAllPermissionStates()
     }
 
     private fun loadSavedConfig() {
-        binding.etDashboardIp.setText(prefs.dashboardIp)
-        binding.etSsid.setText(prefs.ssid)
-        binding.etPassphrase.setText(prefs.passphrase)
+        if (prefs.hasVehicleConfig) {
+            binding.layoutVehicleInfo.visibility = View.VISIBLE
+            binding.tvVehicleEmptyHint.visibility = View.GONE
+            binding.tvSsidValue.text = prefs.ssid
+            binding.tvPassphraseValue.text = prefs.passphrase.ifBlank { "无密码（P2P 直连）" }
+            binding.tvDashboardIpValue.text = prefs.dashboardIp
+        } else {
+            binding.layoutVehicleInfo.visibility = View.GONE
+            binding.tvVehicleEmptyHint.visibility = View.VISIBLE
+        }
         binding.swAutoPreConnect.isChecked = prefs.autoPreConnect
         binding.swPreferWifiP2p.isChecked = prefs.preferWifiP2p
         binding.swPushWechat.isChecked = prefs.pushWechatNotify
@@ -152,29 +166,42 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnSaveConfig.setOnClickListener {
-            prefs.dashboardIp = binding.etDashboardIp.text?.toString().orEmpty()
-            prefs.ssid = binding.etSsid.text?.toString().orEmpty()
-            prefs.passphrase = binding.etPassphrase.text?.toString().orEmpty()
-            loadSavedConfig()
-            castService?.appendExternalLog("已保存车机连接配置: IP=${prefs.dashboardIp}, SSID=${prefs.ssid}")
-            Toast.makeText(this, "配置已保存", Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnShizuku.setOnClickListener {
+        binding.btnPermShizuku.setOnClickListener {
             if (displayHelper.isShizukuReady()) {
                 castService?.appendExternalLog("Shizuku 已就绪且已授权")
-                Toast.makeText(this, "Shizuku 已就绪且已授权", Toast.LENGTH_SHORT).show()
             } else {
                 val requested = displayHelper.requestShizukuPermission()
-                val msg = if (requested) "已请求 Shizuku 授权" else "未检测到 Shizuku 服务，请先启动 Shizuku"
-                castService?.appendExternalLog(msg)
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                if (requested) {
+                    castService?.appendExternalLog("已请求 Shizuku 授权")
+                } else {
+                    showShizukuGuideDialog()
+                }
             }
             updateShizukuUi()
         }
 
-        binding.btnBatteryOpt.setOnClickListener {
+        binding.btnPermWifi.setOnClickListener {
+            val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                perms += Manifest.permission.NEARBY_WIFI_DEVICES
+            }
+            permLauncher.launch(perms.toTypedArray())
+        }
+
+        binding.btnPermBle.setOnClickListener {
+            val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            permLauncher.launch(perms)
+        }
+
+        binding.btnPermCamera.setOnClickListener {
+            permLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+        }
+
+        binding.btnPermBattery.setOnClickListener {
             requestIgnoreBatteryOptimizations()
         }
 
@@ -190,20 +217,7 @@ class SettingsActivity : AppCompatActivity() {
 
         binding.swPreferWifiP2p.setOnCheckedChangeListener { _, isChecked ->
             prefs.preferWifiP2p = isChecked
-            castService?.appendExternalLog("优先原生 Wi-Fi Direct 直连 -> ${if (isChecked) "开启" else "关闭"}")
-        }
-
-        binding.btnRequestPerms.setOnClickListener {
-            val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                perms += Manifest.permission.BLUETOOTH_SCAN
-                perms += Manifest.permission.BLUETOOTH_CONNECT
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                perms += Manifest.permission.NEARBY_WIFI_DEVICES
-                perms += Manifest.permission.POST_NOTIFICATIONS
-            }
-            permLauncher.launch(perms.toTypedArray())
+            castService?.appendExternalLog("原生 Wi-Fi Direct 直连 -> ${if (isChecked) "开启" else "关闭"}")
         }
 
         binding.btnResetDisplay.setOnClickListener {
@@ -212,14 +226,12 @@ class SettingsActivity : AppCompatActivity() {
             Toast.makeText(this, "已重置虚拟屏并重新启动高德", Toast.LENGTH_SHORT).show()
         }
 
-        binding.btnProbeDashboard.setOnClickListener {
-            val ok = castService?.probeDashboardCapabilities() == true
-            val msg = if (ok) {
-                "已发送探测指令，结果将记录在下方日志与本地文件中"
-            } else {
-                "请先连接车机后再探测"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        binding.btnOpenGuide.setOnClickListener {
+            startActivity(Intent(this, GuideActivity::class.java))
+        }
+
+        binding.btnAbout.setOnClickListener {
+            showAboutDialog()
         }
 
         binding.btnNotifyAccess.setOnClickListener {
@@ -244,12 +256,6 @@ class SettingsActivity : AppCompatActivity() {
             castService?.appendExternalLog("来电提醒推送开关 -> ${if (isChecked) "开启" else "关闭"}")
         }
 
-        binding.btnTestNotify.setOnClickListener {
-            val ok = castService?.sendTestNotification() == true
-            val msg = if (ok) "已在投屏画面顶部弹出测试横幅（返回首页预览或看仪表）" else "请先启动导航预览或连接车机后再测试"
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-        }
-
         binding.btnCopyLogs.setOnClickListener {
             val text = castService?.getLogSnapshot().orEmpty()
             if (text.isBlank()) {
@@ -268,14 +274,41 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateAllPermissionStates() {
+        updateShizukuUi()
+        updateRuntimePermissionsUi()
+        updateBatteryOptUi()
+        updateNotifyAccessUi()
+    }
+
+    private fun hasPerm(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun updateShizukuUi() {
-        if (displayHelper.isShizukuReady()) {
-            binding.tvShizukuState.text = "已授权"
-            binding.tvShizukuState.setTextColor(ContextCompat.getColor(this, R.color.status_green))
+        val granted = displayHelper.isShizukuReady()
+        binding.tvPermShizukuState.visibility = if (granted) View.VISIBLE else View.GONE
+        binding.btnPermShizuku.visibility = if (granted) View.GONE else View.VISIBLE
+    }
+
+    private fun updateRuntimePermissionsUi() {
+        val wifiGranted = hasPerm(Manifest.permission.ACCESS_FINE_LOCATION) &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                hasPerm(Manifest.permission.NEARBY_WIFI_DEVICES))
+        binding.tvPermWifiState.visibility = if (wifiGranted) View.VISIBLE else View.GONE
+        binding.btnPermWifi.visibility = if (wifiGranted) View.GONE else View.VISIBLE
+
+        val bleGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            hasPerm(Manifest.permission.BLUETOOTH_SCAN) && hasPerm(Manifest.permission.BLUETOOTH_CONNECT)
         } else {
-            binding.tvShizukuState.text = "未授权"
-            binding.tvShizukuState.setTextColor(ContextCompat.getColor(this, R.color.status_amber))
+            hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)
         }
+        binding.tvPermBleState.visibility = if (bleGranted) View.VISIBLE else View.GONE
+        binding.btnPermBle.visibility = if (bleGranted) View.GONE else View.VISIBLE
+
+        val cameraGranted = hasPerm(Manifest.permission.CAMERA)
+        binding.tvPermCameraState.visibility = if (cameraGranted) View.VISIBLE else View.GONE
+        binding.btnPermCamera.visibility = if (cameraGranted) View.GONE else View.VISIBLE
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
@@ -284,27 +317,17 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun updateBatteryOptUi() {
-        if (isIgnoringBatteryOptimizations()) {
-            binding.btnBatteryOpt.setText(R.string.action_battery_opt_done)
-            binding.btnBatteryOpt.setTextColor(ContextCompat.getColor(this, R.color.status_green))
-        } else {
-            binding.btnBatteryOpt.setText(R.string.action_battery_opt)
-            binding.btnBatteryOpt.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-        }
+        val granted = isIgnoringBatteryOptimizations()
+        binding.tvPermBatteryState.visibility = if (granted) View.VISIBLE else View.GONE
+        binding.btnPermBattery.visibility = if (granted) View.GONE else View.VISIBLE
     }
 
     private fun updateNotifyAccessUi() {
-        if (DashboardNotificationListener.isNotificationAccessEnabled(this)) {
-            binding.tvNotifyAccessState.text = "已授权"
-            binding.tvNotifyAccessState.setTextColor(ContextCompat.getColor(this, R.color.status_green))
-            binding.btnNotifyAccess.setText(R.string.action_grant_notify_access_done)
-            binding.btnNotifyAccess.setTextColor(ContextCompat.getColor(this, R.color.status_green))
-        } else {
-            binding.tvNotifyAccessState.text = "未授权"
-            binding.tvNotifyAccessState.setTextColor(ContextCompat.getColor(this, R.color.status_amber))
-            binding.btnNotifyAccess.setText(R.string.action_grant_notify_access)
-            binding.btnNotifyAccess.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-        }
+        val granted = DashboardNotificationListener.isNotificationAccessEnabled(this)
+        binding.tvNotifyAccessState.visibility = if (granted) View.VISIBLE else View.GONE
+        binding.btnNotifyAccess.visibility = if (granted) View.GONE else View.VISIBLE
+        binding.swPushWechat.isEnabled = granted
+        binding.swPushCall.isEnabled = granted
     }
 
     private fun requestIgnoreBatteryOptimizations() {
@@ -380,6 +403,75 @@ class SettingsActivity : AppCompatActivity() {
         Toast.makeText(this, "已扫码覆盖 Wi-Fi：${prefs.ssid}", Toast.LENGTH_LONG).show()
     }
 
+    private fun showAboutDialog() {
+        val versionName = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrDefault("0.3.3")
+        AlertDialog.Builder(this)
+            .setTitle("关于 NS125LA CarWith")
+            .setMessage(
+                "版本：v$versionName\n\n" +
+                    "面向新大洲本田 TFT 彩屏仪表车型的轻量级 Android 无线投屏工具。\n\n" +
+                    "基于离屏 VirtualDisplay 与硬件 H.264 编码，将手机完整版高德地图投送至摩托车仪表，支持息屏放兜里持续导航、BLE 靠近预连与原生 Wi-Fi Direct 静默直连。\n\n" +
+                    "已实车验证：NS125LA\n" +
+                    "理论兼容：NS150LA / NS150GX 等新大洲本田同系车型"
+            )
+            .setPositiveButton("项目 GitHub") { _, _ ->
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PROJECT_GITHUB_URL)))
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showShizukuGuideDialog() {
+        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (binderAlive) {
+            AlertDialog.Builder(this)
+                .setTitle("需要 Shizuku 授权")
+                .setMessage(
+                    "检测到 Shizuku 服务正在运行，但尚未对本应用授权。\n\n" +
+                        "授权后即可在离屏虚拟屏中运行完整版高德地图并支持息屏导航。"
+                )
+                .setPositiveButton("立即授权") { _, _ ->
+                    displayHelper.requestShizukuPermission()
+                }
+                .setNegativeButton("稍后再说", null)
+                .show()
+            return
+        }
+
+        val shizukuLaunchIntent = packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+        val installed = shizukuLaunchIntent != null
+        val message = if (installed) {
+            "本应用需要借助 Shizuku 在离屏虚拟屏中运行高德地图（无需 Root）。\n\n" +
+                "1. 点击下方「打开 Shizuku」，通过「无线调试」启动服务；\n" +
+                "2. 启动成功后返回本页面；\n" +
+                "3. 点击「检查 / 授权 Shizuku」并选择始终允许。"
+        } else {
+            "本应用需要借助 Shizuku 在离屏虚拟屏中运行高德地图（无需 Root）。\n\n" +
+                "1. 先下载安装并打开 Shizuku；\n" +
+                "2. 按官方教程通过「无线调试」启动服务；\n" +
+                "3. 启动后返回本页面点击「检查 / 授权 Shizuku」。"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("请先启动并授权 Shizuku")
+            .setMessage(message)
+            .setPositiveButton(if (installed) "打开 Shizuku" else "查看安装教程") { _, _ ->
+                if (shizukuLaunchIntent != null) {
+                    runCatching { startActivity(shizukuLaunchIntent) }
+                } else {
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(SHIZUKU_GUIDE_URL)))
+                    }
+                }
+            }
+            .setNegativeButton("我知道了", null)
+            .show()
+    }
+
     private fun appendLogLine(line: String) {
         if (binding.tvLog.text == "暂无日志") {
             binding.tvLog.text = ""
@@ -399,5 +491,12 @@ class SettingsActivity : AppCompatActivity() {
         castService?.removeLogListener(logListener)
         runCatching { unbindService(serviceConn) }
         super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_GUIDE_SHIZUKU = "extra_guide_shizuku"
+        private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        private const val SHIZUKU_GUIDE_URL = "https://github.com/RikkaApps/Shizuku"
+        private const val PROJECT_GITHUB_URL = "https://github.com/zs1211/ns125la-carwith"
     }
 }

@@ -18,6 +18,9 @@ class AppPrefs(context: Context) {
         get() = prefs.getString(KEY_PASSPHRASE, DEFAULT_PASSPHRASE).orEmpty()
         set(value) = prefs.edit().putString(KEY_PASSPHRASE, value.trim()).apply()
 
+    val hasVehicleConfig: Boolean
+        get() = ssid.isNotBlank()
+
     var pushWechatNotify: Boolean
         get() = prefs.getBoolean(KEY_PUSH_WECHAT, true)
         set(value) = prefs.edit().putBoolean(KEY_PUSH_WECHAT, value).apply()
@@ -34,6 +37,10 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_PREFER_WIFI_P2P, true)
         set(value) = prefs.edit().putBoolean(KEY_PREFER_WIFI_P2P, value).apply()
 
+    var hasSeenGuide: Boolean
+        get() = prefs.getBoolean(KEY_HAS_SEEN_GUIDE, false)
+        set(value) = prefs.edit().putBoolean(KEY_HAS_SEEN_GUIDE, value).apply()
+
     companion object {
         private const val PREFS_NAME = "ns125la_carwith_prefs"
         private const val KEY_DASHBOARD_IP = "dashboard_ip"
@@ -43,9 +50,10 @@ class AppPrefs(context: Context) {
         private const val KEY_PUSH_CALL = "push_call_notify"
         private const val KEY_AUTO_PRE_CONNECT = "auto_pre_connect"
         private const val KEY_PREFER_WIFI_P2P = "prefer_wifi_p2p"
+        private const val KEY_HAS_SEEN_GUIDE = "has_seen_guide"
 
         const val DEFAULT_DASHBOARD_IP = "192.168.13.1"
-        const val DEFAULT_SSID = "DIRECT-LA-016700"
-        const val DEFAULT_PASSPHRASE = "12345678"
+        const val DEFAULT_SSID = ""
+        const val DEFAULT_PASSPHRASE = ""
     }
 }

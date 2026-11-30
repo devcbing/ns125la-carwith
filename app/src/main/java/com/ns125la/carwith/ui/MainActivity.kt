@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
 
     private var downX = 0f
     private var downY = 0f
+    private var hasCheckedInitialShizuku = false
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -160,12 +161,43 @@ class MainActivity : AppCompatActivity() {
         setupFloatingShadow()
         setupPreviewAndTouch()
         renderCastState(CastingForegroundService.CastState.IDLE)
+
+        checkInitialShizukuAuthorization()
+    }
+
+    private fun checkInitialShizukuAuthorization() {
+        if (!prefs.hasSeenGuide) {
+            startActivity(Intent(this, GuideActivity::class.java))
+            return
+        }
+        if (hasCheckedInitialShizuku) return
+        hasCheckedInitialShizuku = true
+        if (!displayHelper.isShizukuReady()) {
+            val intent = Intent(this, SettingsActivity::class.java).apply {
+                putExtra(SettingsActivity.EXTRA_GUIDE_SHIZUKU, true)
+            }
+            startActivity(intent)
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
-        castService?.startBleAutoPreConnect()
+        val svc = castService
+        renderCastState(svc?.castState ?: CastingForegroundService.CastState.IDLE)
+        if (prefs.hasSeenGuide && !hasCheckedInitialShizuku) {
+            checkInitialShizukuAuthorization()
+            return
+        }
+        // If user just returned from Settings after granting Shizuku, auto-launch Amap seamlessly
+        if (svc != null &&
+            svc.castState == CastingForegroundService.CastState.IDLE &&
+            !svc.isVirtualDisplayActive &&
+            svc.isShizukuReady()
+        ) {
+            svc.setOrientation(true)
+            svc.launchAmapOnVirtualDisplay()
+        }
+        svc?.startBleAutoPreConnect()
     }
 
     private fun setupFloatingShadow() {
@@ -203,6 +235,10 @@ class MainActivity : AppCompatActivity() {
                     svc.castState == CastingForegroundService.CastState.STREAMING
                 )
             if (!isWorking) {
+                if (!prefs.hasVehicleConfig) {
+                    showScanRequiredDialog()
+                    return@setOnClickListener
+                }
                 svc.startCasting(prefs.dashboardIp, prefs.ssid, prefs.passphrase)
                 if (!svc.isVirtualDisplayActive && svc.isShizukuReady()) {
                     svc.launchAmapOnVirtualDisplay()
@@ -500,6 +536,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchWifiQrScanner() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            return
+        }
         val options = ScanOptions().apply {
             setCaptureActivity(QrScanActivity::class.java)
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -509,6 +551,17 @@ class MainActivity : AppCompatActivity() {
             setBarcodeImageEnabled(false)
         }
         qrScanLauncher.launch(options)
+    }
+
+    private fun showScanRequiredDialog() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("请先扫码绑定车机")
+            .setMessage("当前尚未保存车机 Wi-Fi 信息。\n\n请先打开仪表投屏/连接界面，扫描屏幕上的二维码，扫码后将自动保存并开始投屏。")
+            .setPositiveButton("去扫码连接") { _, _ ->
+                launchWifiQrScanner()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun handleScannedWifiAndConnect(raw: String) {

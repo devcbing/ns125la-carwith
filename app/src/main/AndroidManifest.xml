@@ -41,6 +41,7 @@
         <package android:name="com.autonavi.minimap" />
         <package android:name="com.tencent.mm" />
         <package android:name="com.sundirohonda.app" />
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <application
@@ -63,6 +64,12 @@
 
         <activity
             android:name=".ui.SettingsActivity"
+            android:exported="false"
+            android:parentActivityName=".ui.MainActivity"
+            android:screenOrientation="portrait" />
+
+        <activity
+            android:name=".ui.GuideActivity"
             android:exported="false"
             android:parentActivityName=".ui.MainActivity"
             android:screenOrientation="portrait" />

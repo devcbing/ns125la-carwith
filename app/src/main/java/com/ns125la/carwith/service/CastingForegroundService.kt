@@ -247,7 +247,7 @@ class CastingForegroundService : Service() {
     }
 
     fun startBleAutoPreConnect() {
-        if (!appPrefs.autoPreConnect) {
+        if (!appPrefs.autoPreConnect || !appPrefs.hasVehicleConfig) {
             bleManager.stopScanning()
             return
         }

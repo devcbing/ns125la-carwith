@@ -21,12 +21,17 @@
     <string name="preview_placeholder_desc">点击下方「开始投屏」即可连接 NS125LA 仪表开始导航</string>
 
     <string name="settings_title">设置与调试</string>
+    <string name="guide_title">使用说明</string>
+    <string name="about_title">关于</string>
     <string name="settings_section_connection">车机连接配置</string>
     <string name="action_scan_wifi_qr">扫码获取</string>
+    <string name="vehicle_not_bound_hint">尚未绑定车机，请点击右上角「扫码获取」或返回首页扫码连接</string>
+    <string name="action_go_authorize">去授权</string>
     <string name="switch_auto_preconnect">BLE 感知自动预连（靠近车辆提前握手）</string>
-    <string name="switch_prefer_wifi_p2p">优先原生 Wi-Fi Direct 静默直连（免弹窗）</string>
+    <string name="switch_prefer_wifi_p2p">原生 Wi-Fi Direct 静默直连（免弹窗）</string>
     <string name="settings_section_notify">仪表消息推送（微信 / 来电）</string>
-    <string name="settings_section_debug">权限与调试工具</string>
+    <string name="settings_section_debug">权限管理</string>
+    <string name="action_go_enable">去开启</string>
     <string name="settings_section_logs">实时运行日志</string>
     <string name="notification_listener_label">NS125LA 仪表消息推送</string>
     <string name="action_grant_notify_access">开启通知使用权（微信 / 来电弹窗）</string>

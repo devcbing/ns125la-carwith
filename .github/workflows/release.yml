@@ -74,13 +74,16 @@ jobs:
           files: ${{ steps.apk.outputs.apk_path }}
 
       - name: Deploy Latest APK to ns125la.cloud (Keep Only 1 Version)
-        if: ${{ secrets.DEPLOY_SSH_KEY != '' && secrets.DEPLOY_HOST != '' }}
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER || 'opc' }}
           APK_PATH: ${{ steps.apk.outputs.apk_path }}
         run: |
+          if [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_HOST" ]; then
+            echo "DEPLOY_SSH_KEY or DEPLOY_HOST secret is not configured; skipping deploy."
+            exit 0
+          fi
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key

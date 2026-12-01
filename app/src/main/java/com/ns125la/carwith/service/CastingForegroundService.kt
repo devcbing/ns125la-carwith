@@ -487,6 +487,15 @@ class CastingForegroundService : Service() {
             onStreamingChanged = { streaming ->
                 serviceScope.launch {
                     if (streaming) {
+                        acquireWakeLock()
+                        if (isPortraitMode) {
+                            emitLog("仪表已主动请求拉流，自动切换横屏并启动视频编码")
+                            setOrientation(false)
+                        } else if (encoder == null) {
+                            val (w, h) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, false)
+                            reconfigureEncoderAndDisplay(w, h, currentFps, currentBitRate, keepDisplay = true)
+                        }
+                        requestImmediateKeyFrame()
                         updateState(CastState.STREAMING)
                     } else if (server != null) {
                         updateState(CastState.READY)

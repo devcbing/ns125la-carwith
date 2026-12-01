@@ -1,7 +1,32 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.isFile) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(envName: String, propName: String): String {
+    return System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty(propName)?.takeIf { it.isNotBlank() }
+        ?: ""
+}
+
+val releaseStoreFile = signingProp("SIGNING_STORE_FILE", "storeFile")
+val releaseStorePassword = signingProp("SIGNING_STORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingProp("SIGNING_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingProp("SIGNING_KEY_PASSWORD", "keyPassword")
+val hasFixedSigning = releaseStoreFile.isNotEmpty() &&
+    file(releaseStoreFile).isFile &&
+    releaseStorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty()
 
 android {
     namespace = "com.ns125la.carwith"
@@ -16,9 +41,28 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasFixedSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFile)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasFixedSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             isMinifyEnabled = false
+            if (hasFixedSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

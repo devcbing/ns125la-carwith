@@ -307,7 +307,8 @@ class CastingForegroundService : Service() {
             preConnecting = false
             emitLog("预连：检测到已有 p2p 网卡 IP (${existingAddr.hostAddress})，直接建立协议通道")
             val p2pNet = p2pManager.findWifiOrP2pNetwork()
-            startServerAndEncoder(existingAddr, dashboardIp, p2pNet, isPreConnect = true)
+            val targetIp = resolveTargetDashboardIp(dashboardIp, existingAddr, null)
+            startServerAndEncoder(existingAddr, targetIp, p2pNet, isPreConnect = true)
             return
         }
 
@@ -322,7 +323,7 @@ class CastingForegroundService : Service() {
             timeoutMs = 10_000L,
             onConnected = { network, localAddr, gwIp ->
                 preConnecting = false
-                val targetIp = dashboardIp.ifBlank { gwIp }
+                val targetIp = resolveTargetDashboardIp(dashboardIp, localAddr, gwIp)
                 serviceScope.launch {
                     if (castState == CastState.IDLE || castState == CastState.ERROR) {
                         bleManager.stopScanning()
@@ -335,6 +336,18 @@ class CastingForegroundService : Service() {
                 emitLog("后台静默预连未完成（不影响手动投屏）: $reason")
             }
         )
+    }
+
+    private fun resolveTargetDashboardIp(
+        configuredIp: String,
+        localAddr: InetAddress,
+        detectedGwIp: String?
+    ): String {
+        val resolved = P2pConnectionManager.resolveDashboardIp(configuredIp, localAddr, detectedGwIp)
+        if (configuredIp.isNotBlank() && resolved != configuredIp.trim()) {
+            emitLog("自动适配车机网关 IP: $resolved（原配置 ${configuredIp.trim()} 与本机 ${localAddr.hostAddress} 不在同网段）")
+        }
+        return resolved
     }
 
     fun startCasting(
@@ -365,7 +378,8 @@ class CastingForegroundService : Service() {
         val existingAddr = p2pManager.findLocalP2pAddress()
         if (existingAddr != null) {
             val p2pNet = p2pManager.findWifiOrP2pNetwork()
-            startServerAndEncoder(existingAddr, dashboardIp, p2pNet, isPreConnect = false)
+            val targetIp = resolveTargetDashboardIp(dashboardIp, existingAddr, null)
+            startServerAndEncoder(existingAddr, targetIp, p2pNet, isPreConnect = false)
             return
         }
 
@@ -375,7 +389,7 @@ class CastingForegroundService : Service() {
                     ssid = ssid,
                     passphrase = passphrase,
                     onConnected = { network, localAddr, gwIp ->
-                        val targetIp = dashboardIp.ifBlank { gwIp }
+                        val targetIp = resolveTargetDashboardIp(dashboardIp, localAddr, gwIp)
                         serviceScope.launch {
                             if (castState == CastState.CONNECTING || castState == CastState.READY) {
                                 startServerAndEncoder(localAddr, targetIp, network, isPreConnect = false)
@@ -407,7 +421,7 @@ class CastingForegroundService : Service() {
                 ssidHint = ssid,
                 timeoutMs = 6_000L,
                 onConnected = { network, localAddr, gwIp ->
-                    val targetIp = dashboardIp.ifBlank { gwIp }
+                    val targetIp = resolveTargetDashboardIp(dashboardIp, localAddr, gwIp)
                     serviceScope.launch {
                         if (castState == CastState.CONNECTING || castState == CastState.READY) {
                             startServerAndEncoder(localAddr, targetIp, network, isPreConnect = false)

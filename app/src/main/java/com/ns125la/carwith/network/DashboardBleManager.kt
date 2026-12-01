@@ -91,7 +91,7 @@ class DashboardBleManager(
             return false
         }
 
-        val normalizedHint = targetSsidHint.trim().removePrefix("DIRECT-").uppercase()
+        val normalizedHint = P2pConnectionManager.extractDeviceToken(targetSsidHint)
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 handleScanResult(result, normalizedHint, onDashboardDetected)
@@ -232,7 +232,9 @@ class DashboardBleManager(
             if (upper.startsWith("LA-BLE") ||
                 upper.startsWith("CARBIT-") ||
                 upper.startsWith("DIRECT-LA-") ||
+                upper.contains("SDH-") ||
                 upper.contains("NS125") ||
+                upper.contains("NS150") ||
                 upper.contains("C34M") ||
                 (upper.startsWith("LA-") && upper.length >= 6) ||
                 upper.contains("SUNDIRO")

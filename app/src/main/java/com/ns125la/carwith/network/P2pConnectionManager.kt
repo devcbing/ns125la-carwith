@@ -262,27 +262,42 @@ class P2pConnectionManager(
         val target = ssidHint.trim().uppercase()
         if (target.isNotEmpty()) {
             val suffix = target.removePrefix("DIRECT-")
-            if (netName.contains(target) || netName.contains(suffix) || ownerName.contains(suffix)) {
+            val token = extractDeviceToken(target)
+            if (netName.contains(target) ||
+                netName.contains(suffix) ||
+                ownerName.contains(suffix) ||
+                (token.length >= 4 && (netName.contains(token) || ownerName.contains(token)))
+            ) {
                 return true
             }
         }
-        return netName.startsWith("DIRECT-LA-") || ownerName.contains("LA-") || ownerName.contains("NS125")
+        return netName.startsWith("DIRECT-LA-") ||
+            netName.contains("SDH-") ||
+            ownerName.contains("LA-") ||
+            ownerName.contains("SDH-") ||
+            ownerName.contains("NS125") ||
+            ownerName.contains("NS150")
     }
 
     private fun findMatchingPeer(peers: Collection<WifiP2pDevice>, ssidHint: String): WifiP2pDevice? {
         val target = ssidHint.trim().uppercase()
         val suffix = target.removePrefix("DIRECT-")
-        if (suffix.length >= 4) {
+        val token = extractDeviceToken(target)
+        if (suffix.length >= 4 || token.length >= 4) {
             peers.firstOrNull { peer ->
                 val name = peer.deviceName.orEmpty().uppercase()
-                name.contains(target) || name.contains(suffix)
+                name.contains(target) ||
+                    (suffix.length >= 4 && name.contains(suffix)) ||
+                    (token.length >= 4 && name.contains(token))
             }?.let { return it }
         }
         return peers.firstOrNull { peer ->
             val name = peer.deviceName.orEmpty().uppercase()
             name.startsWith("DIRECT-LA-") ||
                 name.startsWith("LA-") ||
+                name.contains("SDH-") ||
                 name.contains("NS125") ||
+                name.contains("NS150") ||
                 name.contains("CARBIT") ||
                 name.contains("C34M")
         }
@@ -348,10 +363,20 @@ class P2pConnectionManager(
                     .map { it.address }
                     .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
                     ?: return
-                val gw = lp.routes
+                val dhcpGw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    lp.dhcpServerAddress
+                        ?.takeIf { !it.isAnyLocalAddress }
+                        ?.hostAddress
+                } else {
+                    null
+                }
+                val routeGw = lp.routes
                     .mapNotNull { it.gateway }
                     .firstOrNull { it is Inet4Address && !it.isAnyLocalAddress }
                     ?.hostAddress
+                val gw = dhcpGw
+                    ?: routeGw
+                    ?: inferGatewayFromLocal(localV4)
                     ?: "192.168.13.1"
                 delivered = true
                 onLog("车机热点已连接: local=${localV4.hostAddress}, gw=$gw")
@@ -429,4 +454,77 @@ class P2pConnectionManager(
     }
 
     fun formatDevice(device: WifiP2pDevice): String = "${device.deviceName} (${device.deviceAddress})"
+
+    companion object {
+        private val DIRECT_RANDOM_PREFIX_REGEX = Regex("^DIRECT-[A-Z0-9]{2}-")
+
+        /**
+         * Strips Wi-Fi Direct SSID prefixes (`DIRECT-` and optional 2-char GO prefix like `DIRECT-go-`)
+         * so `DIRECT-go-SDH-8321C1` yields `SDH-8321C1` and `DIRECT-LA-016700` yields `LA-016700`.
+         */
+        fun extractDeviceToken(ssidHint: String): String {
+            val upper = ssidHint.trim().uppercase()
+            if (upper.isEmpty()) return ""
+            val strippedRandom = DIRECT_RANDOM_PREFIX_REGEX.replaceFirst(upper, "")
+            if (strippedRandom != upper && strippedRandom.isNotEmpty()) {
+                return strippedRandom
+            }
+            return upper.removePrefix("DIRECT-")
+        }
+
+        /**
+         * Infers the standard `.1` gateway IPv4 address for the local `/24` subnet
+         * (e.g. `192.168.49.3` -> `192.168.49.1`).
+         */
+        fun inferGatewayFromLocal(localAddr: InetAddress?): String? {
+            if (localAddr !is Inet4Address || localAddr.isLoopbackAddress || localAddr.isAnyLocalAddress) {
+                return null
+            }
+            val bytes = localAddr.address
+            if (bytes.size != 4) return null
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            return "$b0.$b1.$b2.1"
+        }
+
+        fun isSameSubnet24(ipA: String?, ipB: String?): Boolean {
+            val partsA = ipA?.trim()?.split('.') ?: return false
+            val partsB = ipB?.trim()?.split('.') ?: return false
+            if (partsA.size != 4 || partsB.size != 4) return false
+            return partsA[0] == partsB[0] && partsA[1] == partsB[1] && partsA[2] == partsB[2]
+        }
+
+        /**
+         * Resolves the reachable dashboard IP for the current P2P / Direct-AP link.
+         * If the configured IP (e.g. default `192.168.13.1`) is on a different `/24` subnet than
+         * [localAddr] (e.g. `192.168.49.3` on NS150LA), automatically prefers [detectedGwIp] or the
+         * `.1` gateway of [localAddr]'s subnet to prevent ENETUNREACH.
+         */
+        fun resolveDashboardIp(
+            configuredIp: String,
+            localAddr: InetAddress?,
+            detectedGwIp: String? = null
+        ): String {
+            val trimmedConfigured = configuredIp.trim()
+            val trimmedGw = detectedGwIp?.trim().orEmpty()
+            val localIp = (localAddr as? Inet4Address)
+                ?.takeIf { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                ?.hostAddress
+
+            if (localIp != null) {
+                if (trimmedConfigured.isNotEmpty() && isSameSubnet24(trimmedConfigured, localIp)) {
+                    return trimmedConfigured
+                }
+                if (trimmedGw.isNotEmpty() && isSameSubnet24(trimmedGw, localIp)) {
+                    return trimmedGw
+                }
+                inferGatewayFromLocal(localAddr)?.let { return it }
+            }
+
+            if (trimmedConfigured.isNotEmpty()) return trimmedConfigured
+            if (trimmedGw.isNotEmpty()) return trimmedGw
+            return "192.168.13.1"
+        }
+    }
 }

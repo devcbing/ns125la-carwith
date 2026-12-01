@@ -81,6 +81,9 @@ class CastingForegroundService : Service() {
     @Volatile
     private var preConnecting = false
 
+    @Volatile
+    private var isShuttingDown = false
+
     var castState: CastState = CastState.IDLE
         private set
 
@@ -140,6 +143,12 @@ class CastingForegroundService : Service() {
             )
         }
         emitLog("--- 服务启动 (日志目录: ${getLogDirectoryPath()}) ---")
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        isShuttingDown = false
+        startForeground(NOTIFICATION_ID, buildNotification(notificationTextFor(castState)))
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -724,18 +733,21 @@ class CastingForegroundService : Service() {
         }
     }
 
+    private fun notificationTextFor(state: CastState): String = when (state) {
+        CastState.IDLE -> "待命中 · 准备连接 NS125LA"
+        CastState.CONNECTING -> "正在搜索并连接车机…"
+        CastState.READY -> "协议服务运行中 · 等待仪表拉流"
+        CastState.STREAMING -> "正在向 NS125LA 仪表投屏导航"
+        CastState.ERROR -> "未找到车辆设备 · 请启动车辆后重试"
+    }
+
     private fun updateState(newState: CastState) {
         castState = newState
-        val notifText = when (newState) {
-            CastState.IDLE -> "待命中 · 准备连接 NS125LA"
-            CastState.CONNECTING -> "正在搜索并连接车机…"
-            CastState.READY -> "协议服务运行中 · 等待仪表拉流"
-            CastState.STREAMING -> "正在向 NS125LA 仪表投屏导航"
-            CastState.ERROR -> "未找到车辆设备 · 请启动车辆后重试"
-        }
-        runCatching {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.notify(NOTIFICATION_ID, buildNotification(notifText))
+        if (!isShuttingDown) {
+            runCatching {
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.notify(NOTIFICATION_ID, buildNotification(notificationTextFor(newState)))
+            }
         }
         serviceScope.launch {
             stateListener?.invoke(newState)
@@ -788,20 +800,45 @@ class CastingForegroundService : Service() {
             .build()
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        // If user swipes the app away while not actively casting, clean up the
-        // pre-created VirtualDisplay synchronously so Amap does not jump to main screen.
-        if (castState == CastState.IDLE || castState == CastState.ERROR) {
-            stopCasting(releaseDisplay = true, blocking = true)
-            stopSelf()
+    private fun removeForegroundNotification() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
         }
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    /**
+     * Shuts down casting, virtual display, foreground notification, and stops the service.
+     * Used when the user swipes the app away from recents or exits while idle.
+     */
+    fun shutdownAndStopSelf() {
+        isShuttingDown = true
+        bleManager.stopScanning()
+        stopCasting(releaseDisplay = true, blocking = true)
+        removeForegroundNotification()
+        stopSelf()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // User explicitly swiped/killed the app from recents: tear down everything
+        // synchronously (including VirtualDisplay & Amap) and remove foreground notification.
+        shutdownAndStopSelf()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        isShuttingDown = true
         bleManager.stopScanning()
         DashboardNotificationListener.NotificationBridge.unregister()
         stopCasting(releaseDisplay = true, blocking = true)
+        removeForegroundNotification()
         persistentLogger?.close()
         persistentLogger = null
         serviceScope.cancel()

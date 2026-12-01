@@ -627,14 +627,26 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         stopBreathingLight()
         runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
-        castService?.apply {
+        val svc = castService
+        val shouldStopIdleService = isFinishing && (
+            svc == null ||
+                svc.castState == CastingForegroundService.CastState.IDLE ||
+                svc.castState == CastingForegroundService.CastState.ERROR
+            )
+        svc?.apply {
             setPreviewSurface(null)
             stateListener = null
             errorListener = null
             bindConflictListener = null
             displaySizeListener = null
+            if (shouldStopIdleService) {
+                shutdownAndStopSelf()
+            }
         }
         runCatching { unbindService(serviceConn) }
+        if (shouldStopIdleService) {
+            runCatching { stopService(Intent(this, CastingForegroundService::class.java)) }
+        }
         super.onDestroy()
     }
 }

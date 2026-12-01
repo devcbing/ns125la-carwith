@@ -25,6 +25,8 @@ import java.util.concurrent.Executors
  */
 class VirtualDisplayManager(private val context: Context) {
 
+    var onLog: ((String) -> Unit)? = null
+
     private var virtualDisplay: VirtualDisplay? = null
     private var shizukuDisplayManager: Any? = null
     private var shizukuDisplayCallback: Any? = null
@@ -34,6 +36,9 @@ class VirtualDisplayManager(private val context: Context) {
     private var cachedInjectMethod: Method? = null
     private var cachedSetDisplayIdMethod: Method? = null
     private var directInputUnavailable = false
+    private var cachedPowerManager: Any? = null
+    private var cachedUserActivityMethod: Method? = null
+    private var powerKeepAliveUnavailable = false
 
     val displayId: Int
         get() = if (shizukuDisplayId > 0) shizukuDisplayId else (virtualDisplay?.display?.displayId ?: -1)
@@ -188,11 +193,68 @@ class VirtualDisplayManager(private val context: Context) {
                 shizukuDisplayCallback = realCallback
                 shizukuDisplayId = newId
                 Log.i("VirtualDisplay", "Created privileged ALWAYS_UNLOCKED VirtualDisplay id=$newId")
+                onLog?.invoke("已通过 Shizuku 创建特权虚拟屏 (id=$newId, ALWAYS_UNLOCKED)")
+            } else {
+                onLog?.invoke("Shizuku 特权虚拟屏返回无效 id=$newId，将降级为普通虚拟屏")
             }
             newId
         } catch (t: Throwable) {
+            val cause = t.cause ?: t
             Log.w("VirtualDisplay", "createPrivilegedDisplayViaShizuku failed, falling back", t)
+            onLog?.invoke("Shizuku 特权虚拟屏创建失败，降级为普通虚拟屏: ${cause.javaClass.simpleName}: ${cause.message}")
             -1
+        }
+    }
+
+    /**
+     * Refreshes userActivity exclusively on the VirtualDisplay's own DisplayGroup via Shizuku
+     * IPowerManager so OEM ROMs (e.g. Honor MagicOS) never auto-sleep the VirtualDisplay after
+     * the phone's 30s/60s screen timeout, while letting the phone's main screen sleep normally.
+     */
+    fun keepVirtualDisplayAwake() {
+        val id = displayId
+        if (id <= 0 || !isShizukuReady() || powerKeepAliveUnavailable) return
+        try {
+            if (cachedPowerManager == null || cachedUserActivityMethod == null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+                }
+                val smClass = Class.forName("android.os.ServiceManager")
+                val getService = smClass.getMethod("getService", String::class.java)
+                val rawBinder = getService.invoke(null, "power") as? IBinder ?: return
+                val wrapped = ShizukuBinderWrapper(rawBinder)
+                val stubClass = Class.forName("android.os.IPowerManager\$Stub")
+                val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
+                val pm = asInterface.invoke(null, wrapped) ?: return
+
+                // Only use the 4-arg display-scoped overload: userActivity(int displayId, long time, int event, int flags)
+                // so we never wake up the phone's main display.
+                val method = pm.javaClass.methods.firstOrNull { m ->
+                    m.name == "userActivity" &&
+                        m.parameterTypes.size == 4 &&
+                        m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                        m.parameterTypes[1] == Long::class.javaPrimitiveType &&
+                        m.parameterTypes[2] == Int::class.javaPrimitiveType &&
+                        m.parameterTypes[3] == Int::class.javaPrimitiveType
+                }
+                if (method == null) {
+                    powerKeepAliveUnavailable = true
+                    return
+                }
+                cachedPowerManager = pm
+                cachedUserActivityMethod = method
+            }
+            // USER_ACTIVITY_EVENT_OTHER = 0, USER_ACTIVITY_FLAG_NO_CHANGE_LIGHTS = 1
+            cachedUserActivityMethod?.invoke(
+                cachedPowerManager,
+                id,
+                android.os.SystemClock.uptimeMillis(),
+                0,
+                1
+            )
+        } catch (t: Throwable) {
+            Log.w("VirtualDisplay", "keepVirtualDisplayAwake failed", t)
+            powerKeepAliveUnavailable = true
         }
     }
 

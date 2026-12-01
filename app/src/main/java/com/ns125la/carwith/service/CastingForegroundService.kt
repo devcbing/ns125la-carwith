@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -25,8 +26,11 @@ import com.ns125la.carwith.ui.MainActivity
 import android.view.Surface
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.net.InetAddress
@@ -60,6 +64,8 @@ class CastingForegroundService : Service() {
     private var encoder: H264SurfaceEncoder? = null
     private var server: CarbitServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var virtualDisplayKeepAliveJob: Job? = null
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
@@ -108,7 +114,7 @@ class CastingForegroundService : Service() {
         appPrefs = AppPrefs(this)
         p2pManager = P2pConnectionManager(this, ::emitLog)
         bleManager = DashboardBleManager(this, ::emitLog)
-        displayManager = VirtualDisplayManager(this)
+        displayManager = VirtualDisplayManager(this).apply { onLog = ::emitLog }
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("待命中 · 准备连接 NS125LA"))
         DashboardNotificationListener.NotificationBridge.register { payload ->
@@ -594,6 +600,9 @@ class CastingForegroundService : Service() {
         // Stop old encoder only after GlSurfaceScaler has detached its EGLSurface
         oldEncoder?.stop()
 
+        if (dispId > 0) {
+            startVirtualDisplayKeepAlive()
+        }
         emitLog("VirtualDisplay 就绪 (id=$dispId, ${width}x${height}@${fps}fps, dpi=$effectiveDpi)")
         displaySizeListener?.invoke(currentWidth, currentHeight, isPortraitMode)
     }
@@ -641,6 +650,7 @@ class CastingForegroundService : Service() {
         p2pManager.disconnectDirectAp()
         releaseWakeLock()
         if (releaseDisplay) {
+            stopVirtualDisplayKeepAlive()
             displayManager.release(blocking = blocking)
             surfaceScaler?.release()
             surfaceScaler = null
@@ -649,16 +659,53 @@ class CastingForegroundService : Service() {
         emitLog(if (releaseDisplay) "投屏服务与虚拟屏已停止" else "已手动停止投屏连接")
     }
 
+    private fun startVirtualDisplayKeepAlive() {
+        if (virtualDisplayKeepAliveJob?.isActive == true) return
+        virtualDisplayKeepAliveJob = serviceScope.launch(Dispatchers.IO) {
+            while (isActive && displayManager.displayId > 0) {
+                displayManager.keepVirtualDisplayAwake()
+                delay(VIRTUAL_DISPLAY_KEEPALIVE_MS)
+            }
+        }
+    }
+
+    private fun stopVirtualDisplayKeepAlive() {
+        virtualDisplayKeepAliveJob?.cancel()
+        virtualDisplayKeepAliveJob = null
+    }
+
     private fun acquireWakeLock() {
         runCatching {
             val existing = wakeLock
-            if (existing != null && existing.isHeld) return
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NS125LA:CastWakeLock").apply {
-                setReferenceCounted(false)
-                acquire(WAKE_LOCK_TIMEOUT_MS)
+            if (existing == null || !existing.isHeld) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NS125LA:CastWakeLock").apply {
+                        setReferenceCounted(false)
+                        acquire(WAKE_LOCK_TIMEOUT_MS)
+                    }
+                    emitLog("已开启后台 CPU 防休眠锁 (WakeLock)")
+                }
             }
-            emitLog("已开启后台 CPU 防休眠锁 (WakeLock)")
+        }
+        runCatching {
+            val existingWifi = wifiLock
+            if (existingWifi == null || !existingWifi.isHeld) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wm != null) {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm.createWifiLock(mode, "NS125LA:CastWifiLock").apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                    emitLog("已开启低延迟 Wi-Fi 防休眠锁 (WifiLock)")
+                }
+            }
         }
     }
 
@@ -668,6 +715,12 @@ class CastingForegroundService : Service() {
                 if (wl.isHeld) wl.release()
             }
             wakeLock = null
+        }
+        runCatching {
+            wifiLock?.let { wfl ->
+                if (wfl.isHeld) wfl.release()
+            }
+            wifiLock = null
         }
     }
 
@@ -761,6 +814,7 @@ class CastingForegroundService : Service() {
         private const val MAX_LOG_LINES = 500
         private const val ENCODER_BACKPRESSURE_THRESHOLD = 3
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        private const val VIRTUAL_DISPLAY_KEEPALIVE_MS = 15_000L
 
         private const val PORTRAIT_WIDTH = 960
         private const val PORTRAIT_HEIGHT = 1840

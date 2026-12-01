@@ -74,6 +74,35 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         redrawBothSurfaces()
     }
 
+    /**
+     * Low-frequency keepalive redraw (~2fps) when the virtual display image is static
+     * (e.g. phone screen locked on a straight road), preventing the dashboard from timing out
+     * and reverting to its initial connection screen.
+     */
+    private val encoderKeepAliveRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (released.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
+            val nowNs = System.nanoTime()
+            val idleNs = nowNs - lastEncoderDrawNs
+            val underBackpressure = encoderBackpressureCheck?.invoke() == true
+            if (hasFrame && !underBackpressure && idleNs >= KEEPALIVE_IDLE_THRESHOLD_NS) {
+                val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
+                if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+                    lastEncoderDrawNs = nowNs
+                    lastEncoderPtsNs = ptsNs
+                } else {
+                    destroySurface(encoderEglSurface)
+                    encoderEglSurface = EGL14.EGL_NO_SURFACE
+                    return
+                }
+                makePbufferCurrent()
+            }
+            if (!released.get() && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+                glHandler.postDelayed(this, KEEPALIVE_INTERVAL_MS)
+            }
+        }
+    }
+
     @Volatile
     private var minEncoderFrameIntervalNs: Long = 1_000_000_000L / 30L
     private var lastEncoderDrawNs: Long = 0L
@@ -222,14 +251,23 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     fun setEncoderSurface(surface: Surface?) {
         if (released.get()) return
         runSyncOnGlThread {
+            glHandler.removeCallbacks(encoderKeepAliveRunnable)
             destroySurface(encoderEglSurface)
             encoderEglSurface = EGL14.EGL_NO_SURFACE
             if (surface != null && surface.isValid) {
                 encoderEglSurface = createWindowSurface(surface)
                 if (hasFrame && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-                    val ts = surfaceTexture?.timestamp ?: System.nanoTime()
-                    drawToSurface(encoderEglSurface, presentationTimeNs = ts)
+                    val nowNs = System.nanoTime()
+                    val ts = surfaceTexture?.timestamp ?: nowNs
+                    val ptsNs = maxOf(if (ts > 0L) ts else nowNs, lastEncoderPtsNs + 1_000_000L)
+                    if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+                        lastEncoderDrawNs = nowNs
+                        lastEncoderPtsNs = ptsNs
+                    }
                     makePbufferCurrent()
+                }
+                if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+                    glHandler.postDelayed(encoderKeepAliveRunnable, KEEPALIVE_INTERVAL_MS)
                 }
             }
         }
@@ -251,6 +289,7 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
 
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 glHandler.removeCallbacks(dismissOverlayRunnable)
+                glHandler.removeCallbacks(encoderKeepAliveRunnable)
                 overlayActive = false
                 makePbufferCurrent()
                 if (oesTexId != 0) {
@@ -587,6 +626,8 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     companion object {
         private const val TAG = "GlSurfaceScaler"
         private const val EGL_RECORDABLE_ANDROID = 0x3142
+        private const val KEEPALIVE_INTERVAL_MS = 500L
+        private const val KEEPALIVE_IDLE_THRESHOLD_NS = 450_000_000L
 
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;

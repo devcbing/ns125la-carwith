@@ -46,6 +46,6 @@ class GuideActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val SHIZUKU_GITHUB_URL = "https://github.com/RikkaApps/Shizuku"
+        private const val SHIZUKU_GITHUB_URL = "https://ns125la.cloud/"
     }
 }

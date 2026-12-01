@@ -15,11 +15,14 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.ns125la.carwith.R
@@ -27,8 +30,10 @@ import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.config.WifiQrParser
 import com.ns125la.carwith.databinding.ActivitySettingsBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
+import com.ns125la.carwith.net.PortalApiClient
 import com.ns125la.carwith.service.CastingForegroundService
 import com.ns125la.carwith.service.DashboardNotificationListener
+import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 
 class SettingsActivity : AppCompatActivity() {
@@ -230,6 +235,10 @@ class SettingsActivity : AppCompatActivity() {
             startActivity(Intent(this, GuideActivity::class.java))
         }
 
+        binding.btnCheckUpdate.setOnClickListener {
+            checkForUpdates()
+        }
+
         binding.btnAbout.setOnClickListener {
             showAboutDialog()
         }
@@ -254,6 +263,10 @@ class SettingsActivity : AppCompatActivity() {
         binding.swPushCall.setOnCheckedChangeListener { _, isChecked ->
             prefs.pushCallNotify = isChecked
             castService?.appendExternalLog("来电提醒推送开关 -> ${if (isChecked) "开启" else "关闭"}")
+        }
+
+        binding.btnUploadLogs.setOnClickListener {
+            promptUploadLogs()
         }
 
         binding.btnCopyLogs.setOnClickListener {
@@ -403,10 +416,139 @@ class SettingsActivity : AppCompatActivity() {
         Toast.makeText(this, "已扫码覆盖 Wi-Fi：${prefs.ssid}", Toast.LENGTH_LONG).show()
     }
 
-    private fun showAboutDialog() {
-        val versionName = runCatching {
+    private fun getAppVersionName(): String {
+        return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrDefault("0.3.3")
+        }.getOrNull().orEmpty().ifBlank { "0.3.3" }
+    }
+
+    private fun checkForUpdates() {
+        val currentVersion = getAppVersionName()
+        binding.btnCheckUpdate.isEnabled = false
+        binding.btnCheckUpdate.text = "检查中…"
+        lifecycleScope.launch {
+            val result = PortalApiClient.fetchLatestVersion()
+            if (isFinishing || isDestroyed) return@launch
+            binding.btnCheckUpdate.isEnabled = true
+            binding.btnCheckUpdate.text = getString(R.string.action_check_update)
+
+            result.onSuccess { info ->
+                if (PortalApiClient.compareVersions(info.versionName, currentVersion) > 0) {
+                    val sizeMb = if (info.apkSize > 0) {
+                        String.format("%.2f MB", info.apkSize / (1024.0 * 1024.0))
+                    } else {
+                        ""
+                    }
+                    val detail = buildString {
+                        append("当前版本：v").append(currentVersion)
+                        append("\n最新版本：v").append(info.versionName)
+                        if (sizeMb.isNotEmpty()) append(" ($sizeMb)")
+                        if (info.updatedAt.isNotEmpty()) append("\n更新时间：").append(info.updatedAt)
+                        if (info.notes.isNotEmpty()) append("\n\n更新说明：\n").append(info.notes)
+                    }
+                    AlertDialog.Builder(this@SettingsActivity)
+                        .setTitle("发现新版本")
+                        .setMessage(detail)
+                        .setPositiveButton("立即下载") { _, _ ->
+                            runCatching {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.apkUrl)))
+                            }
+                        }
+                        .setNegativeButton("稍后再说", null)
+                        .show()
+                } else {
+                    Toast.makeText(
+                        this@SettingsActivity,
+                        "当前已是最新版本 (v$currentVersion)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }.onFailure { err ->
+                castService?.appendExternalLog("检查更新失败: ${err.message}")
+                AlertDialog.Builder(this@SettingsActivity)
+                    .setTitle("检查更新失败")
+                    .setMessage("无法连接到更新服务器（${err.message ?: "网络异常"}）。\n\n你也可以直接在浏览器访问下载页。")
+                    .setPositiveButton("打开下载页") { _, _ ->
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PortalApiClient.PORTAL_URL)))
+                        }
+                    }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun promptUploadLogs() {
+        val logText = castService?.getLogSnapshot().orEmpty()
+        if (logText.isBlank()) {
+            Toast.makeText(this, "暂无可上报的日志", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val input = EditText(this).apply {
+            hint = "选填：例如 荣耀手机锁屏后断流 / 连不上仪表"
+            setSingleLine(false)
+            maxLines = 3
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val padH = (20 * resources.displayMetrics.density).toInt()
+            val padV = (8 * resources.displayMetrics.density).toInt()
+            setPadding(padH, padV, padH, 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("一键上报诊断日志")
+            .setMessage("将上传当前运行日志及机型信息（不含个人隐私），用于快速定位问题。")
+            .setView(container)
+            .setPositiveButton("确认上报") { _, _ ->
+                uploadLogsNow(logText, input.text?.toString().orEmpty().trim())
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun uploadLogsNow(logText: String, note: String) {
+        val appVersion = getAppVersionName()
+        val device = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})"
+        binding.btnUploadLogs.isEnabled = false
+        binding.btnUploadLogs.text = "上报中…"
+        lifecycleScope.launch {
+            val result = PortalApiClient.uploadLogs(
+                appVersion = appVersion,
+                device = device,
+                note = note,
+                logText = logText
+            )
+            if (isFinishing || isDestroyed) return@launch
+            binding.btnUploadLogs.isEnabled = true
+            binding.btnUploadLogs.text = getString(R.string.action_upload_logs)
+
+            result.onSuccess { reportId ->
+                castService?.appendExternalLog("日志已上报成功，回执单号: $reportId")
+                AlertDialog.Builder(this@SettingsActivity)
+                    .setTitle("上报成功")
+                    .setMessage("日志已上传至服务器。\n\n回执单号：$reportId\n\n你可以将单号发给开发者以便快速排查。")
+                    .setPositiveButton("复制单号") { _, _ ->
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("CarWith Report ID", reportId))
+                        Toast.makeText(this@SettingsActivity, "已复制单号：$reportId", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("完成", null)
+                    .show()
+            }.onFailure { err ->
+                castService?.appendExternalLog("日志上报失败: ${err.message}")
+                Toast.makeText(
+                    this@SettingsActivity,
+                    "上报失败：${err.message ?: "请检查网络"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun showAboutDialog() {
+        val versionName = getAppVersionName()
         AlertDialog.Builder(this)
             .setTitle("关于 NS125LA CarWith")
             .setMessage(
@@ -416,7 +558,12 @@ class SettingsActivity : AppCompatActivity() {
                     "已实车验证：NS125LA\n" +
                     "理论兼容：NS150LA / NS150GX 等新大洲本田同系车型"
             )
-            .setPositiveButton("项目 GitHub") { _, _ ->
+            .setPositiveButton("官网与下载") { _, _ ->
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PortalApiClient.PORTAL_URL)))
+                }
+            }
+            .setNeutralButton("项目 GitHub") { _, _ ->
                 runCatching {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PROJECT_GITHUB_URL)))
                 }
@@ -496,7 +643,7 @@ class SettingsActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_GUIDE_SHIZUKU = "extra_guide_shizuku"
         private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
-        private const val SHIZUKU_GUIDE_URL = "https://github.com/RikkaApps/Shizuku"
+        private const val SHIZUKU_GUIDE_URL = "https://ns125la.cloud/"
         private const val PROJECT_GITHUB_URL = "https://github.com/zs1211/ns125la-carwith"
     }
 }

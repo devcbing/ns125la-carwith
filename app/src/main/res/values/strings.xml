@@ -22,6 +22,7 @@
 
     <string name="settings_title">设置与调试</string>
     <string name="guide_title">使用说明</string>
+    <string name="action_check_update">检查更新</string>
     <string name="about_title">关于</string>
     <string name="settings_section_connection">车机连接配置</string>
     <string name="action_scan_wifi_qr">扫码获取</string>
@@ -49,6 +50,7 @@
     <string name="action_request_perms">重新申请系统权限</string>
     <string name="action_reset_display">重置虚拟屏</string>
     <string name="action_probe_dashboard">探测仪表能力与参数（需已连车机）</string>
+    <string name="action_upload_logs">上报</string>
     <string name="action_copy_logs">复制</string>
     <string name="action_clear_logs">清空</string>
 </resources>

@@ -139,7 +139,7 @@ class CastingForegroundService : Service() {
         bleManager = DashboardBleManager(this, ::emitLog)
         displayManager = VirtualDisplayManager(this).apply { onLog = ::emitLog }
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("待命中 · 准备连接仪表"))
+        startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.notify_idle)))
         DashboardNotificationListener.NotificationBridge.register { payload ->
             // Only overlay & forward real notifications while actively streaming to the dashboard
             if (castState != CastState.STREAMING) return@register
@@ -163,6 +163,7 @@ class CastingForegroundService : Service() {
             )
         }
         emitLog("--- 服务启动 (日志目录: ${getLogDirectoryPath()}) ---")
+        emitLog("系统: ${VirtualDisplayManager.describeDevice()}")
         ensureLinkWatch()
     }
 
@@ -834,12 +835,12 @@ class CastingForegroundService : Service() {
     private fun notificationTextFor(state: CastState): String = when {
         autoReconnecting && (state == CastState.CONNECTING || state == CastState.READY) ->
             "投屏已断开 · 挂断电话后自动恢复"
-        state == CastState.IDLE -> "待命中 · 准备连接仪表"
+        state == CastState.IDLE -> getString(R.string.notify_idle)
         state == CastState.CONNECTING -> "正在搜索并连接车机…"
         state == CastState.READY -> "协议服务运行中 · 等待仪表拉流"
-        state == CastState.STREAMING -> "正在向仪表投屏导航"
+        state == CastState.STREAMING -> getString(R.string.notify_streaming)
         state == CastState.ERROR -> "未找到车辆设备 · 请启动车辆后重试"
-        else -> "待命中 · 准备连接仪表"
+        else -> getString(R.string.notify_idle)
     }
 
     private fun ensureLinkWatch() {
@@ -1083,7 +1084,7 @@ class CastingForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "Moto Hi 投屏服务",
+                getString(R.string.notification_channel_name),
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)

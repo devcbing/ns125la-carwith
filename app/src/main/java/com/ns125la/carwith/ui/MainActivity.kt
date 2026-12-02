@@ -146,6 +146,11 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        binding.tvHeaderTitle.visibility = if (resources.getBoolean(R.bool.show_header_title)) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
 
         prefs = AppPrefs(this)
         displayHelper = VirtualDisplayManager(this)

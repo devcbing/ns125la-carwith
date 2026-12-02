@@ -285,7 +285,7 @@ class SettingsActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("Moto Hi Logs", text))
+            cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.clipboard_logs_label), text))
             Toast.makeText(this, "已复制运行日志", Toast.LENGTH_SHORT).show()
         }
 
@@ -582,7 +582,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun uploadLogsNow(logText: String, note: String) {
         val appVersion = getAppVersionName()
-        val device = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})"
+        val device = VirtualDisplayManager.describeDevice()
         binding.btnUploadLogs.isEnabled = false
         binding.btnUploadLogs.text = "上报中…"
         lifecycleScope.launch {
@@ -603,7 +603,7 @@ class SettingsActivity : AppCompatActivity() {
                     .setMessage("日志已上传至服务器。\n\n回执单号：$reportId\n\n你可以将单号发给开发者以便快速排查。")
                     .setPositiveButton("复制单号") { _, _ ->
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("Moto Hi Report ID", reportId))
+                        cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.clipboard_report_label), reportId))
                         Toast.makeText(this@SettingsActivity, "已复制单号：$reportId", Toast.LENGTH_SHORT).show()
                     }
                     .setNegativeButton("完成", null)
@@ -622,14 +622,8 @@ class SettingsActivity : AppCompatActivity() {
     private fun showAboutDialog() {
         val versionName = getAppVersionName()
         AlertDialog.Builder(this)
-            .setTitle("关于 Moto Hi")
-            .setMessage(
-                "版本：v$versionName\n\n" +
-                    "Moto Hi 是面向新大洲本田 TFT 彩屏仪表车型的轻量级 Android 无线投屏工具。\n\n" +
-                    "基于离屏 VirtualDisplay 与硬件 H.264 编码，将手机完整版高德地图投送至摩托车仪表，支持息屏放兜里持续导航、BLE 靠近预连与原生 Wi-Fi Direct 静默直连。\n\n" +
-                    "已实车验证：NS125LA\n" +
-                    "理论兼容：NS150LA / NS150GX 等新大洲本田同系车型"
-            )
+            .setTitle(getString(R.string.about_dialog_title))
+            .setMessage(getString(R.string.about_dialog_message, versionName))
             .setPositiveButton("官网与下载") { _, _ ->
                 runCatching {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PortalApiClient.PORTAL_URL)))

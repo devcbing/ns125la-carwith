@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Moto Hi</string>
+    <string name="header_title">Moto Hi</string>
     <string name="app_subtitle">仪表无线投屏</string>
 
     <string name="status_idle">待命中</string>
@@ -19,6 +20,14 @@
     <string name="preview_title">导航预览</string>
     <string name="preview_placeholder_title">准备出发</string>
     <string name="preview_placeholder_desc">点击下方「开始投屏」即可连接仪表开始导航</string>
+    <string name="notify_idle">待命中 · 准备连接仪表</string>
+    <string name="notify_streaming">正在向仪表投屏导航</string>
+    <string name="notification_channel_name">Moto Hi 投屏服务</string>
+    <string name="clipboard_logs_label">Moto Hi Logs</string>
+    <string name="clipboard_report_label">Moto Hi Report ID</string>
+    <string name="about_dialog_title">关于 Moto Hi</string>
+    <string name="about_dialog_message">版本：v%1$s\n\nMoto Hi 是面向新大洲本田 TFT 彩屏仪表车型的轻量级 Android 无线投屏工具。\n\n基于离屏 VirtualDisplay 与硬件 H.264 编码，将手机完整版高德地图投送至摩托车仪表，支持息屏放兜里持续导航、BLE 靠近预连与原生 Wi-Fi Direct 静默直连。\n\n已实车验证：NS125LA\n理论兼容：NS150LA / NS150GX 等新大洲本田同系车型</string>
+    <string name="guide_step_bind">给摩托车通电，打开仪表投屏/连接界面的二维码，点击首页右上角的「扫码」图标即可自动保存并连接。\n\n仅需扫码一次，后续打开 App 将默认记住该车信息（适用于新大洲本田 TFT 仪表，已验证 NS125LA，理论兼容 NS150LA / NS150GX）。</string>
 
     <string name="settings_title">设置与调试</string>
     <string name="guide_title">使用说明</string>

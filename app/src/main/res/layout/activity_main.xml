@@ -36,11 +36,23 @@
                 android:contentDescription="@string/app_name"
                 android:src="@drawable/ic_app_emblem" />
 
+            <TextView
+                android:id="@+id/tvHeaderTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:letterSpacing="0.04"
+                android:text="@string/header_title"
+                android:textColor="@color/text_primary"
+                android:textSize="17sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
             <!-- Ambient Breathing Status Indicator Light (No Text Noise) -->
             <FrameLayout
                 android:layout_width="22dp"
                 android:layout_height="22dp"
-                android:layout_marginStart="2dp">
+                android:layout_marginStart="6dp">
 
                 <View
                     android:id="@+id/viewStatusHalo"

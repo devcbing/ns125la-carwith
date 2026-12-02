@@ -82,8 +82,10 @@ class VirtualDisplayManager(private val context: Context) {
             )
         }
         val id = displayId
+        onLog?.invoke("已创建普通虚拟屏 id=$id（应用进程，无 NEVER_BLANK）")
         if (id > 0 && isShizukuReady()) {
             applyOrientationLockAsync(id)
+            logActualDisplayFlags(id)
         }
         return id
     }
@@ -138,14 +140,21 @@ class VirtualDisplayManager(private val context: Context) {
             // (e.g. Honor MagicOS) ignores FLAG_OWN_DISPLAY_GROUP and forces the display into
             // DisplayGroup 0, FLAG_NEVER_BLANK prevents DisplayManagerService.requestPowerState()
             // from pushing the virtual display into DOZE/OFF when the phone screen turns off.
-            val privateFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+            val basePrivateFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL
+            // TRUSTED / OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED need privileged permissions.
+            // HarmonyOS shell often lacks ADD_TRUSTED_DISPLAY, so those attempts are retried
+            // without them. Omitting PUBLIC still lets the system mark the display private
+            // and attach FLAG_NEVER_BLANK.
+            val trustedPrivateFlags = basePrivateFlags or
                 VIRTUAL_DISPLAY_FLAG_TRUSTED or
                 VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP or
                 VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
-
-            val publicFallbackFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or privateFlags
+            val untrustedGroupFlags = basePrivateFlags or
+                VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP or
+                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
+            val publicFallbackFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or trustedPrivateFlags
 
             val createMethod = idm.javaClass.methods.firstOrNull { m ->
                 m.name == "createVirtualDisplay" &&
@@ -202,24 +211,41 @@ class VirtualDisplayManager(private val context: Context) {
                 return (createMethod.invoke(idm, *args) as? Int) ?: -1
             }
 
-            var usedPrivateNeverBlank = true
-            var newId = runCatching { invokeCreate(privateFlags) }.getOrElse { t ->
-                val cause = t.cause ?: t
-                Log.w("VirtualDisplay", "Private NEVER_BLANK display creation failed, retrying with PUBLIC", cause)
-                onLog?.invoke("私有 NEVER_BLANK 虚拟屏创建失败 (${cause.javaClass.simpleName})，尝试带 PUBLIC 回退")
-                -1
-            }
-            if (newId <= 0) {
-                usedPrivateNeverBlank = false
-                newId = invokeCreate(publicFallbackFlags)
+            val attempts = listOf(
+                trustedPrivateFlags to "NEVER_BLANK+ALWAYS_UNLOCKED",
+                untrustedGroupFlags to "NEVER_BLANK+UNTRUSTED",
+                basePrivateFlags to "NEVER_BLANK+PRIVATE",
+                publicFallbackFlags to "PUBLIC+ALWAYS_UNLOCKED"
+            )
+            var newId = -1
+            var modeTag = ""
+            for ((index, attempt) in attempts.withIndex()) {
+                val (flags, tag) = attempt
+                newId = runCatching { invokeCreate(flags) }.getOrElse { t ->
+                    val cause = t.cause ?: t
+                    Log.w("VirtualDisplay", "VirtualDisplay attempt $tag failed", cause)
+                    onLog?.invoke(
+                        "虚拟屏创建失败 ($tag): ${cause.javaClass.simpleName}: ${cause.message}"
+                    )
+                    -1
+                }
+                if (newId > 0) {
+                    modeTag = tag
+                    break
+                }
+                if (index < attempts.lastIndex) {
+                    onLog?.invoke("改为尝试 ${attempts[index + 1].second}")
+                }
             }
             if (newId > 0) {
                 shizukuDisplayManager = idm
                 shizukuDisplayCallback = realCallback
                 shizukuDisplayId = newId
-                val modeTag = if (usedPrivateNeverBlank) "NEVER_BLANK+ALWAYS_UNLOCKED" else "PUBLIC+ALWAYS_UNLOCKED"
                 Log.i("VirtualDisplay", "Created privileged VirtualDisplay id=$newId ($modeTag)")
                 onLog?.invoke("已通过 Shizuku 创建特权虚拟屏 (id=$newId, $modeTag)")
+                if (modeTag != attempts.first().second) {
+                    logActualDisplayFlags(newId)
+                }
             } else {
                 onLog?.invoke("Shizuku 特权虚拟屏返回无效 id=$newId，将降级为普通虚拟屏")
             }
@@ -588,7 +614,7 @@ class VirtualDisplayManager(private val context: Context) {
         val passed = dimVdState == "ON" && !sfPowerMode.equals("Doze", ignoreCase = true) &&
             !sfPowerMode.equals("Off", ignoreCase = true)
 
-        val deviceInfo = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})"
+        val deviceInfo = describeDevice()
         val verdict = if (passed) {
             "✅ 通过：息屏 4 秒后虚拟屏保持 ON（未进入 DOZE）"
         } else {
@@ -615,6 +641,30 @@ class VirtualDisplayManager(private val context: Context) {
 
         onLog?.invoke("息屏诊断完成: $verdict (id=$targetId, group=$brightGroupId, NEVER_BLANK=$hasNeverBlank, dimState=$dimVdState, sf=$sfPowerMode)")
         return ScreenOffDiagResult(passed = passed, summary = summary, fullReport = fullReport)
+    }
+
+    private fun logActualDisplayFlags(id: Int) {
+        if (id <= 0 || !isShizukuReady()) return
+        val raw = runShizukuCmdWithOutput(
+            arrayOf(
+                "sh", "-c",
+                "dumpsys display | grep -E 'NS125LA-CastDisplay|mDisplayId=$id\$|mDisplayGroupId=' | grep -v BrightnessEvent | head -n 20"
+            )
+        )
+        val info = raw.lines().firstOrNull { it.contains("NS125LA-CastDisplay") }.orEmpty()
+        if (info.isBlank()) {
+            onLog?.invoke("虚拟屏实际标志 id=$id：dumpsys 未找到该屏")
+            return
+        }
+        fun mark(flag: String) = if (info.contains(flag)) "有" else "无"
+        val group = Regex("mDisplayGroupId=(\\d+)").find(raw)?.groupValues?.getOrNull(1) ?: "未知"
+        val state = Regex("state\\s+([A-Z_]+)").find(info)?.groupValues?.getOrNull(1) ?: "未知"
+        onLog?.invoke(
+            "虚拟屏实际标志 id=$id state=$state group=$group " +
+                "NEVER_BLANK=${mark("FLAG_NEVER_BLANK")} PRIVATE=${mark("FLAG_PRIVATE")} " +
+                "OWN_GROUP=${mark("FLAG_OWN_DISPLAY_GROUP")} ALWAYS_UNLOCKED=${mark("FLAG_ALWAYS_UNLOCKED")} " +
+                "TRUSTED=${mark("FLAG_TRUSTED")}"
+        )
     }
 
     private fun runShizukuCmdWithOutput(cmd: Array<String>): String {
@@ -756,6 +806,30 @@ class VirtualDisplayManager(private val context: Context) {
     }
 
     companion object {
+        fun describeDevice(): String {
+            val extras = listOf(
+                "hw_sc.build.platform.version",
+                "ro.build.version.emui"
+            ).mapNotNull { key ->
+                readSystemProperty(key).takeIf { it.isNotBlank() }?.let { "$key=$it" }
+            }
+            return buildString {
+                append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                append(" (Android ").append(Build.VERSION.RELEASE)
+                append(" / API ").append(Build.VERSION.SDK_INT).append(')')
+                if (Build.DISPLAY.isNotBlank()) append(" build=").append(Build.DISPLAY)
+                if (extras.isNotEmpty()) append(' ').append(extras.joinToString(" "))
+            }
+        }
+
+        private fun readSystemProperty(key: String): String {
+            return runCatching {
+                val cls = Class.forName("android.os.SystemProperties")
+                cls.getMethod("get", String::class.java, String::class.java)
+                    .invoke(null, key, "") as? String
+            }.getOrNull().orEmpty()
+        }
+
         // Hidden DisplayManager flags
         private const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         private const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10

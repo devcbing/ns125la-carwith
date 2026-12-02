@@ -12,6 +12,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
@@ -32,7 +33,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -84,6 +87,23 @@ class CastingForegroundService : Service() {
     @Volatile
     private var isShuttingDown = false
 
+    /** User tapped cast and has not tapped stop. Pre-connect alone does not set this. */
+    @Volatile
+    private var userRequestedCast = false
+
+    @Volatile
+    private var autoReconnecting = false
+
+    private var reconnectJob: Job? = null
+    private var linkWatchJob: Job? = null
+    private var controlLostJob: Job? = null
+    private var boundHost: String? = null
+    private var linkMissStreak = 0
+    private val peerSeen = AtomicBoolean(false)
+
+    val isAutoReconnecting: Boolean
+        get() = autoReconnecting
+
     var castState: CastState = CastState.IDLE
         private set
 
@@ -119,7 +139,7 @@ class CastingForegroundService : Service() {
         bleManager = DashboardBleManager(this, ::emitLog)
         displayManager = VirtualDisplayManager(this).apply { onLog = ::emitLog }
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("待命中 · 准备连接 NS125LA"))
+        startForeground(NOTIFICATION_ID, buildNotification("待命中 · 准备连接仪表"))
         DashboardNotificationListener.NotificationBridge.register { payload ->
             // Only overlay & forward real notifications while actively streaming to the dashboard
             if (castState != CastState.STREAMING) return@register
@@ -143,6 +163,7 @@ class CastingForegroundService : Service() {
             )
         }
         emitLog("--- 服务启动 (日志目录: ${getLogDirectoryPath()}) ---")
+        ensureLinkWatch()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -355,6 +376,8 @@ class CastingForegroundService : Service() {
         ssid: String = "",
         passphrase: String = ""
     ) {
+        cancelAutoReconnect()
+        userRequestedCast = true
         bleManager.stopScanning()
         preConnecting = false
 
@@ -465,6 +488,7 @@ class CastingForegroundService : Service() {
 
         server?.stop()
         val peerConnectedLogged = AtomicBoolean(false)
+        var builtServer: CarbitServer? = null
         val newServer = CarbitServer(
             scope = serviceScope,
             onNegotiatedSize = { width, height, fps, bitRate ->
@@ -477,14 +501,17 @@ class CastingForegroundService : Service() {
                     reconfigureEncoderAndDisplay(w, h, fps, bitRate, keepDisplay = true)
                 }
             },
-            onPeerConnected = {
+            onPeerConnected = peer@{
+                if (server !== builtServer) return@peer
+                peerSeen.set(true)
                 if (peerConnectedLogged.compareAndSet(false, true)) {
                     serviceScope.launch {
                         emitLog(if (isPreConnect) "预连成功！仪表通道就绪，点开始投屏即可秒出画面" else "已发现并连接车辆设备")
                     }
                 }
             },
-            onStreamingChanged = { streaming ->
+            onStreamingChanged = stream@{ streaming ->
+                if (server !== builtServer) return@stream
                 serviceScope.launch {
                     if (streaming) {
                         acquireWakeLock()
@@ -507,8 +534,12 @@ class CastingForegroundService : Service() {
             },
             onBindConflict = { port, msg ->
                 serviceScope.launch {
-                    server?.stop()
-                    server = null
+                    userRequestedCast = false
+                    cancelAutoReconnect()
+                    if (server === builtServer) {
+                        server = null
+                        boundHost = null
+                    }
                     p2pManager.disconnectDirectAp()
                     releaseWakeLock()
                     updateState(CastState.ERROR)
@@ -516,13 +547,23 @@ class CastingForegroundService : Service() {
                     errorListener?.invoke(msg)
                 }
             },
+            onControlPlaneChanged = { up ->
+                if (server === builtServer) {
+                    handleControlPlaneChanged(up)
+                }
+            },
             onLog = ::emitLog
         )
+        builtServer = newServer
+        server = newServer
+        peerSeen.set(false)
         val started = newServer.start(localAddr, dashboardIp, p2pNet)
         if (!started) {
+            if (server === newServer) server = null
             return
         }
-        server = newServer
+        boundHost = localAddr.hostAddress
+        linkMissStreak = 0
         updateState(CastState.READY)
     }
 
@@ -665,6 +706,36 @@ class CastingForegroundService : Service() {
         return ok
     }
 
+    fun runScreenOffDiagnostic(onComplete: (VirtualDisplayManager.ScreenOffDiagResult) -> Unit) {
+        if (!displayManager.isShizukuReady()) {
+            onComplete(
+                VirtualDisplayManager.ScreenOffDiagResult(
+                    passed = false,
+                    summary = "Shizuku 未就绪，请先授权 Shizuku 后再执行诊断。",
+                    fullReport = "ERROR: Shizuku not ready"
+                )
+            )
+            return
+        }
+        val needInit = displayManager.displayId <= 0
+        if (needInit) {
+            val (targetW, targetH) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, isPortraitMode)
+            reconfigureEncoderAndDisplay(targetW, targetH, currentFps, currentBitRate, keepDisplay = false)
+            displayManager.launchAppOnVirtualDisplay("com.autonavi.minimap")
+        }
+        acquireWakeLock()
+        emitLog("开始执行息屏投屏诊断（将自动息屏 4 秒后唤醒）...")
+        serviceScope.launch(Dispatchers.IO) {
+            if (needInit) {
+                delay(1500)
+            }
+            val result = displayManager.runScreenOffDiagnostic()
+            serviceScope.launch(Dispatchers.Main) {
+                onComplete(result)
+            }
+        }
+    }
+
     fun isShizukuReady(): Boolean = displayManager.isShizukuReady()
 
     /**
@@ -672,6 +743,10 @@ class CastingForegroundService : Service() {
      * and Amap preview alive so the user can manually cancel/retry without losing routes.
      */
     fun stopCasting(releaseDisplay: Boolean = false, blocking: Boolean = false) {
+        userRequestedCast = false
+        cancelAutoReconnect()
+        boundHost = null
+        linkMissStreak = 0
         preConnecting = false
         bleManager.stopScanning()
         server?.stop()
@@ -756,12 +831,220 @@ class CastingForegroundService : Service() {
         }
     }
 
-    private fun notificationTextFor(state: CastState): String = when (state) {
-        CastState.IDLE -> "待命中 · 准备连接 NS125LA"
-        CastState.CONNECTING -> "正在搜索并连接车机…"
-        CastState.READY -> "协议服务运行中 · 等待仪表拉流"
-        CastState.STREAMING -> "正在向 NS125LA 仪表投屏导航"
-        CastState.ERROR -> "未找到车辆设备 · 请启动车辆后重试"
+    private fun notificationTextFor(state: CastState): String = when {
+        autoReconnecting && (state == CastState.CONNECTING || state == CastState.READY) ->
+            "投屏已断开 · 挂断电话后自动恢复"
+        state == CastState.IDLE -> "待命中 · 准备连接仪表"
+        state == CastState.CONNECTING -> "正在搜索并连接车机…"
+        state == CastState.READY -> "协议服务运行中 · 等待仪表拉流"
+        state == CastState.STREAMING -> "正在向仪表投屏导航"
+        state == CastState.ERROR -> "未找到车辆设备 · 请启动车辆后重试"
+        else -> "待命中 · 准备连接仪表"
+    }
+
+    private fun ensureLinkWatch() {
+        if (linkWatchJob?.isActive == true) return
+        linkWatchJob = serviceScope.launch {
+            while (isActive) {
+                delay(CastLinkRecovery.WATCH_INTERVAL_MS)
+                if (!userRequestedCast || autoReconnecting) {
+                    linkMissStreak = 0
+                    continue
+                }
+                if (castState != CastState.READY && castState != CastState.STREAMING) {
+                    linkMissStreak = 0
+                    continue
+                }
+                val host = boundHost
+                if (!CastLinkRecovery.isBindAddressWatchable(host)) {
+                    linkMissStreak = 0
+                    continue
+                }
+                val up = p2pManager.isLocalAddressUp(host)
+                linkMissStreak = CastLinkRecovery.nextMissStreak(linkMissStreak, up)
+                if (CastLinkRecovery.shouldReconnect(linkMissStreak)) {
+                    linkMissStreak = 0
+                    emitLog("本机投屏地址 $host 已消失，准备自动重连")
+                    onCastLinkLost()
+                }
+            }
+        }
+    }
+
+    private fun handleControlPlaneChanged(up: Boolean) {
+        if (up) {
+            controlLostJob?.cancel()
+            controlLostJob = null
+            return
+        }
+        if (!userRequestedCast || autoReconnecting) return
+        if (castState != CastState.READY && castState != CastState.STREAMING) return
+        controlLostJob?.cancel()
+        controlLostJob = serviceScope.launch {
+            delay(CastLinkRecovery.CONTROL_LOST_GRACE_MS)
+            if (!userRequestedCast || autoReconnecting) return@launch
+            if (castState != CastState.READY && castState != CastState.STREAMING) return@launch
+            emitLog("仪表控制通道已断开，准备自动重连")
+            onCastLinkLost()
+        }
+    }
+
+    private fun onCastLinkLost() {
+        if (!userRequestedCast || autoReconnecting || isShuttingDown) return
+        autoReconnecting = true
+        linkMissStreak = 0
+        controlLostJob?.cancel()
+        emitLog("投屏链路已断开，挂断电话后会自动重连")
+        detachServer()
+        p2pManager.disconnectDirectAp()
+        updateState(CastState.CONNECTING)
+
+        val dashboardIp = appPrefs.dashboardIp
+        val ssid = appPrefs.ssid
+        val passphrase = appPrefs.passphrase
+        reconnectJob = serviceScope.launch {
+            val deadline = SystemClock.elapsedRealtime() + CastLinkRecovery.MAX_WINDOW_MS
+            var attempt = 0
+            var restored = false
+            try {
+                while (isActive && userRequestedCast && SystemClock.elapsedRealtime() < deadline) {
+                    attempt++
+                    emitLog("自动重连第 $attempt 次")
+                    if (attemptReconnect(dashboardIp, ssid, passphrase)) {
+                        restored = true
+                        break
+                    }
+                    if (!userRequestedCast || !isActive) break
+                    delay(CastLinkRecovery.retryDelayMs(attempt))
+                }
+            } finally {
+                reconnectJob = null
+                if (restored) {
+                    autoReconnecting = false
+                    updateState(castState)
+                    emitLog("自动重连成功，已恢复投屏通道")
+                } else if (userRequestedCast && isActive) {
+                    autoReconnecting = false
+                    userRequestedCast = false
+                    detachServer()
+                    p2pManager.dropP2pGroup()
+                    releaseWakeLock()
+                    updateState(CastState.ERROR)
+                    emitLog("自动重连超时，请再点一次投屏")
+                    errorListener?.invoke("通话后自动重连未成功，请再点一次投屏")
+                }
+            }
+        }
+    }
+
+    private suspend fun attemptReconnect(dashboardIp: String, ssid: String, passphrase: String): Boolean {
+        peerSeen.set(false)
+        if (isPortraitMode) {
+            setOrientation(false)
+        }
+        acquireWakeLock()
+        updateState(CastState.CONNECTING)
+
+        val existing = p2pManager.findLocalP2pAddress()
+        val linked = when {
+            existing != null -> {
+                val targetIp = resolveTargetDashboardIp(dashboardIp, existing, null)
+                startServerAndEncoder(existing, targetIp, p2pManager.findWifiOrP2pNetwork(), isPreConnect = false)
+                server != null
+            }
+            appPrefs.preferWifiP2p && p2pManager.hasP2pPermission() -> {
+                connectP2pAndServe(dashboardIp, ssid)
+            }
+            ssid.isNotBlank() && passphrase.isNotBlank() -> {
+                connectApAndServe(dashboardIp, ssid, passphrase)
+            }
+            else -> false
+        }
+        if (!linked || !userRequestedCast) {
+            detachServer()
+            p2pManager.dropP2pGroup()
+            return false
+        }
+        if (awaitDashboardPeer(boundHost)) {
+            return true
+        }
+        detachServer()
+        p2pManager.dropP2pGroup()
+        return false
+    }
+
+    private suspend fun connectP2pAndServe(dashboardIp: String, ssid: String): Boolean {
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { p2pManager.cancelWifiP2pAttempt() }
+            p2pManager.connectViaWifiP2p(
+                ssidHint = ssid,
+                timeoutMs = CastLinkRecovery.P2P_ATTEMPT_TIMEOUT_MS,
+                onConnected = { network, localAddr, gwIp ->
+                    if (!userRequestedCast) {
+                        if (cont.isActive) cont.resume(false)
+                        return@connectViaWifiP2p
+                    }
+                    val targetIp = resolveTargetDashboardIp(dashboardIp, localAddr, gwIp)
+                    startServerAndEncoder(localAddr, targetIp, network, isPreConnect = false)
+                    if (cont.isActive) cont.resume(server != null)
+                },
+                onFailed = { reason ->
+                    emitLog("自动重连暂未连上 ($reason)")
+                    if (cont.isActive) cont.resume(false)
+                }
+            )
+        }
+    }
+
+    private suspend fun connectApAndServe(dashboardIp: String, ssid: String, passphrase: String): Boolean {
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { p2pManager.disconnectDirectAp() }
+            p2pManager.connectToDirectAp(
+                ssid = ssid,
+                passphrase = passphrase,
+                onConnected = { network, localAddr, gwIp ->
+                    if (!userRequestedCast) {
+                        if (cont.isActive) cont.resume(false)
+                        return@connectToDirectAp
+                    }
+                    val targetIp = resolveTargetDashboardIp(dashboardIp, localAddr, gwIp)
+                    startServerAndEncoder(localAddr, targetIp, network, isPreConnect = false)
+                    if (cont.isActive) cont.resume(server != null)
+                },
+                onFailed = { reason ->
+                    emitLog("自动重连暂未连上 ($reason)")
+                    if (cont.isActive) cont.resume(false)
+                }
+            )
+        }
+    }
+
+    private suspend fun awaitDashboardPeer(host: String?): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + CastLinkRecovery.PEER_WAIT_MS
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (!userRequestedCast) return false
+            if (peerSeen.get()) return true
+            if (CastLinkRecovery.isBindAddressWatchable(host) && !p2pManager.isLocalAddressUp(host)) {
+                return false
+            }
+            delay(400)
+        }
+        return peerSeen.get()
+    }
+
+    private fun detachServer() {
+        val dying = server
+        server = null
+        boundHost = null
+        dying?.stop()
+    }
+
+    private fun cancelAutoReconnect() {
+        autoReconnecting = false
+        controlLostJob?.cancel()
+        controlLostJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
     }
 
     private fun updateState(newState: CastState) {
@@ -800,7 +1083,7 @@ class CastingForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "NS125LA 投屏服务",
+                "Moto Hi 投屏服务",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
@@ -815,7 +1098,7 @@ class CastingForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("NS125LA CarWith")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_stat_cast)
             .setContentIntent(openIntent)

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">NS125LA CarWith</string>
+    <string name="app_name">Moto Hi</string>
     <string name="app_subtitle">仪表无线投屏</string>
 
     <string name="status_idle">待命中</string>
@@ -18,7 +18,7 @@
 
     <string name="preview_title">导航预览</string>
     <string name="preview_placeholder_title">准备出发</string>
-    <string name="preview_placeholder_desc">点击下方「开始投屏」即可连接 NS125LA 仪表开始导航</string>
+    <string name="preview_placeholder_desc">点击下方「开始投屏」即可连接仪表开始导航</string>
 
     <string name="settings_title">设置与调试</string>
     <string name="guide_title">使用说明</string>
@@ -34,7 +34,7 @@
     <string name="settings_section_debug">权限管理</string>
     <string name="action_go_enable">去开启</string>
     <string name="settings_section_logs">实时运行日志</string>
-    <string name="notification_listener_label">NS125LA 仪表消息推送</string>
+    <string name="notification_listener_label">Moto Hi 仪表消息推送</string>
     <string name="action_grant_notify_access">开启通知使用权（微信 / 来电弹窗）</string>
     <string name="action_grant_notify_access_done">通知使用权：已授权</string>
     <string name="switch_push_wechat">推送微信消息到仪表</string>
@@ -49,6 +49,7 @@
     <string name="action_battery_opt_done">后台保活：已忽略电池优化</string>
     <string name="action_request_perms">重新申请系统权限</string>
     <string name="action_reset_display">重置虚拟屏</string>
+    <string name="action_screen_off_diag">息屏投屏诊断（一键测试）</string>
     <string name="action_probe_dashboard">探测仪表能力与参数（需已连车机）</string>
     <string name="action_upload_logs">上报</string>
     <string name="action_copy_logs">复制</string>

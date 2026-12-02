@@ -466,6 +466,8 @@ class MainActivity : AppCompatActivity() {
         if (isWorking && !isPreConnectedPortrait) {
             if (state == CastingForegroundService.CastState.STREAMING) {
                 binding.btnToggleCast.setText(R.string.action_stop_cast)
+            } else if (castService?.isAutoReconnecting == true) {
+                binding.btnToggleCast.text = "取消自动重连"
             } else {
                 binding.btnToggleCast.text = "停止连接"
             }

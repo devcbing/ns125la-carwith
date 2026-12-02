@@ -34,6 +34,7 @@ class CarbitServer(
     private val onStreamingChanged: (Boolean) -> Unit = {},
     private val onRequestKeyFrame: () -> Unit = {},
     private val onBindConflict: (port: Int, message: String) -> Unit = { _, _ -> },
+    private val onControlPlaneChanged: (Boolean) -> Unit = {},
     private val onLog: (String) -> Unit
 ) {
     private data class EncodedFrame(
@@ -69,6 +70,7 @@ class CarbitServer(
     private var awaitingKeyFrame = true
 
     private val overflowDropCount = AtomicInteger(0)
+    private val controlClients = AtomicInteger(0)
 
     @Volatile
     private var lastDropLogMs = 0L
@@ -292,6 +294,7 @@ class CarbitServer(
         onPeerConnected()
         val output = sock.getOutputStream()
         try {
+            trackControlClient(alive = true)
             sock.tcpNoDelay = true
             val input = sock.getInputStream()
             var isFirstPacket = true
@@ -391,10 +394,21 @@ class CarbitServer(
         } catch (e: Exception) {
             onLog("PXC client closed: ${e.message}")
         } finally {
+            trackControlClient(alive = false)
             synchronized(pxcWriteLock) {
                 if (activePxcOutput === output) activePxcOutput = null
             }
             runCatching { sock.close() }
+        }
+    }
+
+    private fun trackControlClient(alive: Boolean) {
+        val left = if (alive) controlClients.incrementAndGet() else controlClients.decrementAndGet()
+        if (alive && left == 1) {
+            runCatching { onControlPlaneChanged(true) }
+        } else if (!alive && left <= 0) {
+            controlClients.set(0)
+            runCatching { onControlPlaneChanged(false) }
         }
     }
 
@@ -409,6 +423,7 @@ class CarbitServer(
         onLog("RV Ctrl connected: ${sock.inetAddress.hostAddress}")
         onPeerConnected()
         try {
+            trackControlClient(alive = true)
             sock.tcpNoDelay = true
             val input = sock.getInputStream()
             val output = sock.getOutputStream()
@@ -478,6 +493,7 @@ class CarbitServer(
         } catch (e: Exception) {
             onLog("RV Ctrl closed: ${e.message}")
         } finally {
+            trackControlClient(alive = false)
             runCatching { sock.close() }
         }
     }

@@ -419,6 +419,36 @@ class P2pConnectionManager(
     }
 
     /**
+     * Drops a half-dead Wi-Fi Direct group so the next auto-reconnect can form a new one
+     * after a phone call tears the link down.
+     */
+    @SuppressLint("MissingPermission")
+    fun dropP2pGroup() {
+        init()
+        cancelWifiP2pAttempt()
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        runCatching { mgr.removeGroup(ch, null) }
+    }
+
+    /**
+     * True when [host] is still assigned to an interface that is up.
+     * A phone call that removes the p2p interface makes the bound address disappear.
+     */
+    fun isLocalAddressUp(host: String?): Boolean {
+        val target = host?.trim().orEmpty()
+        if (target.isEmpty() || target == "0.0.0.0") return false
+        val ifaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return false
+        for (iface in ifaces) {
+            if (!iface.isUp || iface.isLoopback) continue
+            for (addr in iface.inetAddresses) {
+                if (addr.hostAddress == target) return true
+            }
+        }
+        return false
+    }
+
+    /**
      * Finds the local IPv4 address on any active `p2p*` network interface (e.g. 192.168.13.20).
      */
     fun findLocalP2pAddress(): InetAddress? {

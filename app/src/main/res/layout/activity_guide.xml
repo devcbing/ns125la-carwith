@@ -140,7 +140,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:lineSpacingExtra="4dp"
-                    android:text="给摩托车通电，打开仪表投屏/连接界面的二维码，点击首页右上角的「扫码」图标即可自动保存并连接。\n\n仅需扫码一次，后续打开 App 将默认记住该车信息（支持 NS125LA，理论兼容 NS150LA / NS150GX 等新大洲本田同系 TFT 仪表车型）。"
+                    android:text="给摩托车通电，打开仪表投屏/连接界面的二维码，点击首页右上角的「扫码」图标即可自动保存并连接。\n\n仅需扫码一次，后续打开 App 将默认记住该车信息（适用于新大洲本田 TFT 仪表，已验证 NS125LA，理论兼容 NS150LA / NS150GX）。"
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp" />
             </LinearLayout>

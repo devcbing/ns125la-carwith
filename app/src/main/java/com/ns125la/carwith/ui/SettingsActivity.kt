@@ -43,6 +43,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var displayHelper: VirtualDisplayManager
 
     private var castService: CastingForegroundService? = null
+    private var pendingDiagResult: VirtualDisplayManager.ScreenOffDiagResult? = null
 
     private val logListener: (String) -> Unit = { line ->
         runOnUiThread {
@@ -139,6 +140,10 @@ class SettingsActivity : AppCompatActivity() {
         super.onResume()
         loadSavedConfig()
         updateAllPermissionStates()
+        pendingDiagResult?.let { pending ->
+            pendingDiagResult = null
+            showScreenOffDiagResultDialog(pending)
+        }
     }
 
     private fun loadSavedConfig() {
@@ -231,6 +236,10 @@ class SettingsActivity : AppCompatActivity() {
             Toast.makeText(this, "已重置虚拟屏并重新启动高德", Toast.LENGTH_SHORT).show()
         }
 
+        binding.btnScreenOffDiag.setOnClickListener {
+            startScreenOffDiagnostic()
+        }
+
         binding.btnOpenGuide.setOnClickListener {
             startActivity(Intent(this, GuideActivity::class.java))
         }
@@ -276,7 +285,7 @@ class SettingsActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("NS125LA CarWith Logs", text))
+            cm.setPrimaryClip(ClipData.newPlainText("Moto Hi Logs", text))
             Toast.makeText(this, "已复制运行日志", Toast.LENGTH_SHORT).show()
         }
 
@@ -479,6 +488,69 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    private fun startScreenOffDiagnostic() {
+        val svc = castService
+        if (svc == null) {
+            Toast.makeText(this, "投屏服务尚未就绪，请稍后再试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!svc.isShizukuReady()) {
+            showShizukuGuideDialog()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("息屏投屏诊断测试")
+            .setMessage(
+                "点击「开始测试」后，手机将自动息屏约 4 秒并自动点亮，用于检测息屏后虚拟屏和高德导航是否保持运行。\n\n" +
+                    "测试期间请勿触碰屏幕；若手机设有锁屏密码，亮屏后解锁即可查看并一键上报结果。"
+            )
+            .setPositiveButton("开始测试") { _, _ ->
+                binding.btnScreenOffDiag.isEnabled = false
+                binding.btnScreenOffDiag.text = "正在执行息屏诊断…"
+                svc.runScreenOffDiagnostic { result ->
+                    if (isFinishing || isDestroyed) return@runScreenOffDiagnostic
+                    binding.btnScreenOffDiag.isEnabled = true
+                    binding.btnScreenOffDiag.text = getString(R.string.action_screen_off_diag)
+                    if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                        showScreenOffDiagResultDialog(result)
+                    } else {
+                        pendingDiagResult = result
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showScreenOffDiagResultDialog(result: VirtualDisplayManager.ScreenOffDiagResult) {
+        val title = if (result.passed) "息屏诊断通过" else "息屏诊断发现异常"
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(result.summary)
+            .setPositiveButton("一键上报给开发者") { _, _ ->
+                val fullPayload = buildString {
+                    appendLine(result.fullReport)
+                    val appLogs = castService?.getLogSnapshot().orEmpty()
+                    if (appLogs.isNotBlank()) {
+                        appendLine()
+                        appendLine("---------- 应用运行日志 ----------")
+                        appendLine(appLogs)
+                    }
+                }
+                uploadLogsNow(
+                    logText = fullPayload,
+                    note = if (result.passed) "息屏诊断-通过" else "息屏诊断-异常"
+                )
+            }
+            .setNeutralButton("复制报告") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("NS125LA ScreenOff Diag", result.fullReport))
+                Toast.makeText(this, "已复制完整诊断报告", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
     private fun promptUploadLogs() {
         val logText = castService?.getLogSnapshot().orEmpty()
         if (logText.isBlank()) {
@@ -531,7 +603,7 @@ class SettingsActivity : AppCompatActivity() {
                     .setMessage("日志已上传至服务器。\n\n回执单号：$reportId\n\n你可以将单号发给开发者以便快速排查。")
                     .setPositiveButton("复制单号") { _, _ ->
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("CarWith Report ID", reportId))
+                        cm.setPrimaryClip(ClipData.newPlainText("Moto Hi Report ID", reportId))
                         Toast.makeText(this@SettingsActivity, "已复制单号：$reportId", Toast.LENGTH_SHORT).show()
                     }
                     .setNegativeButton("完成", null)
@@ -550,10 +622,10 @@ class SettingsActivity : AppCompatActivity() {
     private fun showAboutDialog() {
         val versionName = getAppVersionName()
         AlertDialog.Builder(this)
-            .setTitle("关于 NS125LA CarWith")
+            .setTitle("关于 Moto Hi")
             .setMessage(
                 "版本：v$versionName\n\n" +
-                    "面向新大洲本田 TFT 彩屏仪表车型的轻量级 Android 无线投屏工具。\n\n" +
+                    "Moto Hi 是面向新大洲本田 TFT 彩屏仪表车型的轻量级 Android 无线投屏工具。\n\n" +
                     "基于离屏 VirtualDisplay 与硬件 H.264 编码，将手机完整版高德地图投送至摩托车仪表，支持息屏放兜里持续导航、BLE 靠近预连与原生 Wi-Fi Direct 静默直连。\n\n" +
                     "已实车验证：NS125LA\n" +
                     "理论兼容：NS150LA / NS150GX 等新大洲本田同系车型"

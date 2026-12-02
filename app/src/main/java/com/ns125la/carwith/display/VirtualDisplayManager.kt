@@ -133,26 +133,25 @@ class VirtualDisplayManager(private val context: Context) {
             val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
             val idm = asInterface.invoke(null, wrapped) ?: return -1
 
-            // Build VirtualDisplayConfig with ALWAYS_UNLOCKED + OWN_DISPLAY_GROUP + TRUSTED
-            val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+            // Build VirtualDisplayConfig without VIRTUAL_DISPLAY_FLAG_PUBLIC so AOSP
+            // VirtualDisplayAdapter sets FLAG_PRIVATE | FLAG_NEVER_BLANK. Even if an OEM ROM
+            // (e.g. Honor MagicOS) ignores FLAG_OWN_DISPLAY_GROUP and forces the display into
+            // DisplayGroup 0, FLAG_NEVER_BLANK prevents DisplayManagerService.requestPowerState()
+            // from pushing the virtual display into DOZE/OFF when the phone screen turns off.
+            val privateFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                 VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
                 VIRTUAL_DISPLAY_FLAG_TRUSTED or
                 VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP or
                 VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
 
-            val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
-            val builderCtor = builderClass.getConstructor(
-                String::class.java,
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType
-            )
-            val builder = builderCtor.newInstance("NS125LA-CastDisplay", width, height, dpi)
-            builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
-            builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
-            val config = builderClass.getMethod("build").invoke(builder)
+            val publicFallbackFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or privateFlags
+
+            val createMethod = idm.javaClass.methods.firstOrNull { m ->
+                m.name == "createVirtualDisplay" &&
+                    m.parameterTypes.isNotEmpty() &&
+                    m.parameterTypes[0].name == "android.hardware.display.VirtualDisplayConfig"
+            } ?: return -1
 
             // Create a dummy IVirtualDisplayCallback Binder stub
             val cbStubClass = Class.forName("android.hardware.display.IVirtualDisplayCallback\$Stub")
@@ -171,29 +170,56 @@ class VirtualDisplayManager(private val context: Context) {
             // Prefer real Binder subclass of IVirtualDisplayCallback$Stub via anonymous Binder token if needed
             val realCallback = createVirtualDisplayCallbackBinder() ?: cbProxy
 
-            val createMethod = idm.javaClass.methods.firstOrNull { m ->
-                m.name == "createVirtualDisplay" &&
-                    m.parameterTypes.isNotEmpty() &&
-                    m.parameterTypes[0].name == "android.hardware.display.VirtualDisplayConfig"
-            } ?: return -1
-
-            val args = Array<Any?>(createMethod.parameterTypes.size) { idx ->
-                val pt = createMethod.parameterTypes[idx]
-                when {
-                    pt.name == "android.hardware.display.VirtualDisplayConfig" -> config
-                    pt.name == "android.hardware.display.IVirtualDisplayCallback" -> realCallback
-                    pt == String::class.java -> "com.android.shell"
-                    pt == Int::class.javaPrimitiveType -> -1
-                    else -> null
+            fun invokeCreate(flags: Int): Int {
+                val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
+                val builderCtor = builderClass.getConstructor(
+                    String::class.java,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType
+                )
+                val builder = builderCtor.newInstance("NS125LA-CastDisplay", width, height, dpi)
+                builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
+                builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
+                // Also set an explicit displayGroupName when available (Android 14+ hidden API)
+                // as a second hint for LogicalDisplayMapper to assign a dedicated DisplayGroup.
+                runCatching {
+                    builderClass.getMethod("setDisplayGroupName", String::class.java)
+                        .invoke(builder, "NS125LA-CastGroup")
                 }
+                val config = builderClass.getMethod("build").invoke(builder)
+
+                val args = Array<Any?>(createMethod.parameterTypes.size) { idx ->
+                    val pt = createMethod.parameterTypes[idx]
+                    when {
+                        pt.name == "android.hardware.display.VirtualDisplayConfig" -> config
+                        pt.name == "android.hardware.display.IVirtualDisplayCallback" -> realCallback
+                        pt == String::class.java -> "com.android.shell"
+                        pt == Int::class.javaPrimitiveType -> -1
+                        else -> null
+                    }
+                }
+                return (createMethod.invoke(idm, *args) as? Int) ?: -1
             }
-            val newId = (createMethod.invoke(idm, *args) as? Int) ?: -1
+
+            var usedPrivateNeverBlank = true
+            var newId = runCatching { invokeCreate(privateFlags) }.getOrElse { t ->
+                val cause = t.cause ?: t
+                Log.w("VirtualDisplay", "Private NEVER_BLANK display creation failed, retrying with PUBLIC", cause)
+                onLog?.invoke("私有 NEVER_BLANK 虚拟屏创建失败 (${cause.javaClass.simpleName})，尝试带 PUBLIC 回退")
+                -1
+            }
+            if (newId <= 0) {
+                usedPrivateNeverBlank = false
+                newId = invokeCreate(publicFallbackFlags)
+            }
             if (newId > 0) {
                 shizukuDisplayManager = idm
                 shizukuDisplayCallback = realCallback
                 shizukuDisplayId = newId
-                Log.i("VirtualDisplay", "Created privileged ALWAYS_UNLOCKED VirtualDisplay id=$newId")
-                onLog?.invoke("已通过 Shizuku 创建特权虚拟屏 (id=$newId, ALWAYS_UNLOCKED)")
+                val modeTag = if (usedPrivateNeverBlank) "NEVER_BLANK+ALWAYS_UNLOCKED" else "PUBLIC+ALWAYS_UNLOCKED"
+                Log.i("VirtualDisplay", "Created privileged VirtualDisplay id=$newId ($modeTag)")
+                onLog?.invoke("已通过 Shizuku 创建特权虚拟屏 (id=$newId, $modeTag)")
             } else {
                 onLog?.invoke("Shizuku 特权虚拟屏返回无效 id=$newId，将降级为普通虚拟屏")
             }
@@ -482,6 +508,131 @@ class VirtualDisplayManager(private val context: Context) {
         val id = displayId
         if (id <= 0 || !isShizukuReady()) return
         runShizukuCmd(arrayOf("input", "-d", id.toString(), "keyevent", "4"))
+    }
+
+    data class ScreenOffDiagResult(
+        val passed: Boolean,
+        val summary: String,
+        val fullReport: String
+    )
+
+    /**
+     * Runs an automated bright -> screen-off (4s) -> wake diagnostic via Shizuku shell to verify
+     * whether the VirtualDisplay stays ON (via FLAG_NEVER_BLANK / own DisplayGroup) and keeps Amap
+     * alive when the phone screen is turned off.
+     */
+    fun runScreenOffDiagnostic(): ScreenOffDiagResult {
+        val targetId = displayId
+        if (!isShizukuReady()) {
+            return ScreenOffDiagResult(
+                passed = false,
+                summary = "Shizuku 未就绪，无法执行息屏诊断。",
+                fullReport = "ERROR: Shizuku not ready"
+            )
+        }
+        if (targetId <= 0) {
+            return ScreenOffDiagResult(
+                passed = false,
+                summary = "虚拟屏尚未创建，请先启动虚拟屏后重试。",
+                fullReport = "ERROR: VirtualDisplay not active (displayId=$targetId)"
+            )
+        }
+
+        val script = """
+            echo "=== 0. BRIGHT DISPLAY ==="
+            dumpsys display | grep -E 'DisplayDeviceInfo\{"NS125LA-CastDisplay"|mDisplayId=0$|mDisplayId=$targetId$|mDisplayGroupId=|mFlags=|displayId $targetId,' | grep -v 'BrightnessEvent' | head -n 45
+            echo "=== 0.5 DISPLAY GROUPS ==="
+            dumpsys display | grep -A 8 'Display Groups:' | head -n 16
+            input keyevent 223
+            sleep 4
+            echo "=== 1. DIM DISPLAY ==="
+            dumpsys display | grep -E 'DisplayDeviceInfo\{"NS125LA-CastDisplay"|DisplayDeviceInfo\{"内置屏幕"|mDisplayId=0$|mDisplayId=$targetId$|mDisplayGroupId=|mState=' | grep -v 'BrightnessEvent' | head -n 40
+            echo "=== 2. POWER ==="
+            dumpsys power | grep -iE 'mWakefulness|powerGroupId|Power Group' | head -n 20
+            echo "=== 3. SF ==="
+            dumpsys SurfaceFlinger | grep -iE -A 4 'NS125LA-CastDisplay|LayerStack=$targetId$' | head -n 30
+            echo "=== 4. WINDOWS ==="
+            dumpsys window windows | grep -iE -B 1 -A 2 'mDisplayId=$targetId |displayId=$targetId,' | head -n 30
+            input keyevent 224
+        """.trimIndent()
+
+        val rawOutput = runShizukuCmdWithOutput(arrayOf("sh", "-c", script))
+
+        val brightSection = rawOutput.substringAfter("=== 0. BRIGHT DISPLAY ===", "")
+            .substringBefore("=== 0.5 DISPLAY GROUPS ===")
+        val dimSection = rawOutput.substringAfter("=== 1. DIM DISPLAY ===", "")
+            .substringBefore("=== 2. POWER ===")
+        val sfSection = rawOutput.substringAfter("=== 3. SF ===", "")
+            .substringBefore("=== 4. WINDOWS ===")
+        val winSection = rawOutput.substringAfter("=== 4. WINDOWS ===", "")
+
+        val brightVdLine = brightSection.lines().firstOrNull { it.contains("DisplayDeviceInfo") && it.contains("NS125LA-CastDisplay") }.orEmpty()
+        val dimVdLine = dimSection.lines().firstOrNull { it.contains("DisplayDeviceInfo") && it.contains("NS125LA-CastDisplay") }.orEmpty()
+
+        val hasNeverBlank = brightVdLine.contains("FLAG_NEVER_BLANK")
+        val hasPrivate = brightVdLine.contains("FLAG_PRIVATE")
+        val hasOwnGroupFlag = brightVdLine.contains("FLAG_OWN_DISPLAY_GROUP")
+        val hasAlwaysUnlocked = brightVdLine.contains("FLAG_ALWAYS_UNLOCKED")
+
+        val brightGroupId = Regex("displayId\\s+$targetId,\\s*displayGroupId\\s+(\\d+)")
+            .find(brightSection)?.groupValues?.getOrNull(1)
+            ?: Regex("mDisplayId=$targetId\\s*\\n\\s*mDisplayGroupId=(\\d+)")
+                .find(brightSection)?.groupValues?.getOrNull(1)
+            ?: "未知"
+
+        val dimVdState = Regex("state\\s+([A-Z_]+)").find(dimVdLine)?.groupValues?.getOrNull(1) ?: "未知"
+        val sfPowerMode = Regex("powerMode=([A-Za-z_]+)").find(sfSection)?.groupValues?.getOrNull(1) ?: "未知"
+        val hasAmapWin = winSection.contains("com.autonavi.minimap")
+        val amapZeroAlpha = winSection.contains("alpha=0.0") && !winSection.contains("NewMapActivity")
+
+        val passed = dimVdState == "ON" && !sfPowerMode.equals("Doze", ignoreCase = true) &&
+            !sfPowerMode.equals("Off", ignoreCase = true)
+
+        val deviceInfo = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})"
+        val verdict = if (passed) {
+            "✅ 通过：息屏 4 秒后虚拟屏保持 ON（未进入 DOZE）"
+        } else {
+            "❌ 异常：息屏后虚拟屏状态=$dimVdState, SF powerMode=$sfPowerMode"
+        }
+
+        val summary = buildString {
+            appendLine(verdict)
+            appendLine("机型：$deviceInfo")
+            appendLine("虚拟屏 ID：$targetId  |  DisplayGroupId：$brightGroupId")
+            appendLine("关键标志：NEVER_BLANK=${if (hasNeverBlank) "有" else "无"} / PRIVATE=${if (hasPrivate) "有" else "无"} / OWN_GROUP=${if (hasOwnGroupFlag) "有" else "无"} / ALWAYS_UNLOCKED=${if (hasAlwaysUnlocked) "有" else "无"}")
+            appendLine("息屏后虚拟屏 state：$dimVdState  |  SF powerMode：$sfPowerMode")
+            append("息屏后高德窗口：${if (hasAmapWin) (if (amapZeroAlpha) "仅见隐藏窗口(alpha=0)" else "存活") else "未检测到"}")
+        }
+
+        val fullReport = buildString {
+            appendLine("========== NS125LA 息屏投屏诊断报告 ==========")
+            appendLine(summary)
+            appendLine()
+            appendLine("---------- 原始系统快照 ----------")
+            appendLine(rawOutput.ifBlank { "(Shizuku 命令无输出)" })
+            appendLine("==============================================")
+        }
+
+        onLog?.invoke("息屏诊断完成: $verdict (id=$targetId, group=$brightGroupId, NEVER_BLANK=$hasNeverBlank, dimState=$dimVdState, sf=$sfPowerMode)")
+        return ScreenOffDiagResult(passed = passed, summary = summary, fullReport = fullReport)
+    }
+
+    private fun runShizukuCmdWithOutput(cmd: Array<String>): String {
+        return try {
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+            val proc = method.invoke(null, cmd, null, null) as Process
+            val stdout = proc.inputStream.bufferedReader().use { it.readText() }
+            val stderr = proc.errorStream.bufferedReader().use { it.readText() }
+            proc.waitFor()
+            if (stderr.isNotBlank()) "$stdout\n[STDERR]\n$stderr" else stdout
+        } catch (t: Throwable) {
+            "Shizuku exec error: ${t.javaClass.simpleName}: ${t.message}"
+        }
     }
 
     private fun runShizukuCmd(cmd: Array<String>): Boolean {

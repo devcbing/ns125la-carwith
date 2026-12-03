@@ -101,6 +101,10 @@ class CastingForegroundService : Service() {
     private var boundHost: String? = null
     private var linkMissStreak = 0
     private val peerSeen = AtomicBoolean(false)
+    @Volatile
+    private var dashboardHuName: String = ""
+    @Volatile
+    private var dashboardChannel: String = ""
 
     val isAutoReconnecting: Boolean
         get() = autoReconnecting
@@ -534,6 +538,10 @@ class CastingForegroundService : Service() {
                     reconfigureEncoderAndDisplay(w, h, fps, bitRate, keepDisplay = true)
                 }
             },
+            onDashboardInfo = { huName, channel ->
+                dashboardHuName = huName
+                dashboardChannel = channel
+            },
             onPeerConnected = peer@{
                 if (server !== builtServer) return@peer
                 peerSeen.set(true)
@@ -649,16 +657,27 @@ class CastingForegroundService : Service() {
         emitLog("已强制重建虚拟屏 (${targetW}x${targetH})")
     }
 
+    private fun resolveDashboardBottomInsetPx(encHeight: Int): Int {
+        val isNwg150 = dashboardHuName.contains("NWG150", ignoreCase = true) ||
+            dashboardChannel == "49905" ||
+            appPrefs.ssid.contains("NWG150", ignoreCase = true)
+        if (!isNwg150) return 0
+        // NWG150 overlays a bottom-center speedometer pill (~16% of 600px = 96px) over the cast view.
+        return ((encHeight * NWG150_BOTTOM_INSET_RATIO).toInt() and 1.inv())
+            .coerceIn(48, encHeight / 3)
+    }
+
     private fun computeTargetSize(baseW: Int, baseH: Int, portrait: Boolean): Pair<Int, Int> {
         if (portrait) {
             // Native phone-grade HD portrait (960x1840 @ 400dpi -> 384x736dp)
             return PORTRAIT_WIDTH to PORTRAIT_HEIGHT
         }
-        // Render landscape at 2x dashboard resolution (1600x960 @ 400dpi -> 640x384dp)
-        // so DPI stays identical across portrait/landscape, then GPU-downsample 2x SSAA to 800x480.
-        val longSide = maxOf(baseW, baseH) * LANDSCAPE_RENDER_SCALE
-        val shortSide = minOf(baseW, baseH) * LANDSCAPE_RENDER_SCALE
-        return longSide to shortSide
+        // Render landscape at 2x dashboard safe area (e.g. 1600x960 for NS125LA, 2048x1008 for NWG150)
+        // so DPI stays identical across portrait/landscape and Amap lays out above bottom overlays.
+        val encW = maxOf(baseW, baseH)
+        val encH = minOf(baseW, baseH)
+        val safeH = (encH - resolveDashboardBottomInsetPx(encH)).coerceAtLeast(240)
+        return (encW * LANDSCAPE_RENDER_SCALE) to (safeH * LANDSCAPE_RENDER_SCALE)
     }
 
     private fun reconfigureEncoderAndDisplay(
@@ -689,6 +708,11 @@ class CastingForegroundService : Service() {
         if (needEncoder) {
             val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
             val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
+            val bottomInset = if (isStandbyCasting) 0 else resolveDashboardBottomInsetPx(encH)
+            scaler.setEncoderBottomInsetPx(bottomInset)
+            if (bottomInset > 0) {
+                emitLog("已启用 NWG150 底部避让: bottomInset=${bottomInset}px (有效投屏区 ${encW}x${encH - bottomInset})")
+            }
             val enc = H264SurfaceEncoder(encW, encH, fps, bitRate) { nal, ts, isKeyFrame ->
                 if (!isPortraitMode || isStandbyCasting) {
                     server?.enqueueH264Frame(nal, ts, isKeyFrame)
@@ -1262,6 +1286,7 @@ class CastingForegroundService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val MAX_LOG_LINES = 500
         private const val ENCODER_BACKPRESSURE_THRESHOLD = 3
+        private const val NWG150_BOTTOM_INSET_RATIO = 0.16f
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
         private const val VIRTUAL_DISPLAY_KEEPALIVE_MS = 15_000L
 

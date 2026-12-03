@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class CarbitServer(
     private val scope: CoroutineScope,
     private val onNegotiatedSize: (width: Int, height: Int, fps: Int, bitRate: Int) -> Unit,
+    private val onDashboardInfo: (huName: String, channel: String) -> Unit = { _, _ -> },
     private val onPeerConnected: () -> Unit = {},
     private val onStreamingChanged: (Boolean) -> Unit = {},
     private val onRequestKeyFrame: () -> Unit = {},
@@ -335,6 +336,12 @@ class CarbitServer(
                         onLog("PXC: dashboard replied UNSUPPORT (0x80000010)")
                     }
                     0x00010010 -> { // ECP_C2P_CLIENT_INFO -> 0x00010011 with phone JSON + RSA HUID
+                        runCatching {
+                            val reqJson = JSONObject(String(cmd.payload, StandardCharsets.UTF_8))
+                            val huName = reqJson.optString("HUName", "")
+                            val channel = reqJson.optString("channel", "")
+                            onDashboardInfo(huName, channel)
+                        }
                         val replyBytes = buildClientInfoReply(cmd.payload)
                         synchronized(pxcWriteLock) {
                             CmdBaseHead(0x00010011, replyBytes).writeTo(output)
@@ -472,7 +479,7 @@ class CarbitServer(
                                 put("viewAreaConfig", JSONObject().put("state", 0))
                             }
                         }
-                        onLog("RV ConfigExtend: supportFunction=$supportFunc, movieMode=$isMovieMode, req=${reqStr.take(160)}")
+                        onLog("RV ConfigExtend: supportFunction=$supportFunc, movieMode=$isMovieMode, req=${reqStr.take(1000)}")
                         val rlyJson = replyObj.toString().toByteArray(StandardCharsets.UTF_8)
                         output.write(RvProtocol.buildCtrlPacket(RvProtocol.RLY_CONFIG_CAPTURE_EXTEND, req.cmdToken, rlyJson))
                         output.flush()

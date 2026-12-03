@@ -108,6 +108,8 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
 
     @Volatile
     private var minEncoderFrameIntervalNs: Long = 1_000_000_000L / 30L
+    @Volatile
+    private var encoderBottomInsetPx: Int = 0
     private var lastEncoderDrawNs: Long = 0L
     private var lastEncoderPtsNs: Long = 0L
 
@@ -156,6 +158,18 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     fun setTargetEncoderFps(fps: Int) {
         val clamped = fps.coerceIn(10, 60)
         minEncoderFrameIntervalNs = 1_000_000_000L / clamped
+    }
+
+    /**
+     * Reserves a solid black band at the bottom of the encoded dashboard frame (in encoder pixels)
+     * and shifts the mirrored content upward, preventing dashboard bottom overlays (e.g. NWG150
+     * speedometer pill) from covering Amap's bottom navigation bar. Preview surface is unaffected.
+     */
+    fun setEncoderBottomInsetPx(insetPx: Int) {
+        val clamped = insetPx.coerceAtLeast(0)
+        if (encoderBottomInsetPx == clamped) return
+        encoderBottomInsetPx = clamped
+        requestRedrawToEncoder()
     }
 
     /**
@@ -547,7 +561,21 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         val h = dims[1]
         if (w <= 0 || h <= 0) return true
 
-        GLES20.glViewport(0, 0, w, h)
+        val bottomInset = if (target === encoderEglSurface) {
+            encoderBottomInsetPx.coerceIn(0, h / 2)
+        } else {
+            0
+        }
+        val contentH = (h - bottomInset).coerceAtLeast(1)
+
+        if (bottomInset > 0) {
+            GLES20.glViewport(0, 0, w, h)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        }
+
+        // OpenGL origin is bottom-left: y = bottomInset shifts content upward above the black band.
+        GLES20.glViewport(0, bottomInset, w, contentH)
         GLES20.glUseProgram(program)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -566,7 +594,7 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         GLES20.glDisableVertexAttribArray(aTexCoordLoc)
 
         if (overlayActive && overlayTexId != 0 && overlayProgram != 0) {
-            drawOverlayBanner(w, h)
+            drawOverlayBanner(w, contentH)
         }
 
         if (presentationTimeNs > 0L) {

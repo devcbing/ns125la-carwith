@@ -20,6 +20,7 @@ import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.encoder.BannerBitmapRenderer
 import com.ns125la.carwith.encoder.GlSurfaceScaler
 import com.ns125la.carwith.encoder.H264SurfaceEncoder
+import com.ns125la.carwith.encoder.StandbyBitmapRenderer
 import com.ns125la.carwith.network.DashboardBleManager
 import com.ns125la.carwith.network.P2pConnectionManager
 import com.ns125la.carwith.protocol.CarbitServer
@@ -103,6 +104,14 @@ class CastingForegroundService : Service() {
 
     val isAutoReconnecting: Boolean
         get() = autoReconnecting
+
+    /**
+     * True when BLE auto-connect is actively streaming the static standby cover to the dashboard
+     * while the phone stays in portrait mode waiting for the user to tap "Start Cast".
+     */
+    @Volatile
+    var isStandbyCasting: Boolean = false
+        private set
 
     var castState: CastState = CastState.IDLE
         private set
@@ -382,16 +391,35 @@ class CastingForegroundService : Service() {
         bleManager.stopScanning()
         preConnecting = false
 
-        // Fast path: already pre-connected in READY state -> switch to landscape & push IDR immediately!
-        if (castState == CastState.READY && server != null) {
-            emitLog("命中预连通道！立刻切换横屏并推送视频流")
+        // Fast path: already pre-connected (either READY or streaming the standby cover)
+        // -> clear standby bitmap, switch to landscape Amap & push IDR immediately!
+        if (server != null &&
+            (castState == CastState.READY || (castState == CastState.STREAMING && isStandbyCasting))
+        ) {
+            val wasStandby = isStandbyCasting
+            isStandbyCasting = false
+            surfaceScaler?.setEncoderStandbyBitmap(null)
+            emitLog(
+                if (wasStandby) {
+                    "已从待机画面切换至高德导航！立刻切横屏并推送视频流"
+                } else {
+                    "命中预连通道！立刻切换横屏并推送视频流"
+                }
+            )
             acquireWakeLock()
             if (isPortraitMode) {
                 setOrientation(false)
+            } else if (encoder == null) {
+                val (w, h) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, false)
+                reconfigureEncoderAndDisplay(w, h, currentFps, currentBitRate, keepDisplay = true)
             }
             requestImmediateKeyFrame()
+            updateState(castState)
             return
         }
+
+        isStandbyCasting = false
+        surfaceScaler?.setEncoderStandbyBitmap(null)
 
         if (isPortraitMode) {
             setOrientation(false)
@@ -440,7 +468,11 @@ class CastingForegroundService : Service() {
             }
         }
 
-        if (appPrefs.preferWifiP2p && p2pManager.hasP2pPermission()) {
+        val isSoftApOnlySsid = ssid.isNotBlank() &&
+            passphrase.isNotBlank() &&
+            !ssid.startsWith("DIRECT-", ignoreCase = true)
+
+        if (!isSoftApOnlySsid && appPrefs.preferWifiP2p && p2pManager.hasP2pPermission()) {
             p2pManager.connectViaWifiP2p(
                 ssidHint = ssid,
                 timeoutMs = 6_000L,
@@ -516,16 +548,24 @@ class CastingForegroundService : Service() {
                 serviceScope.launch {
                     if (streaming) {
                         acquireWakeLock()
-                        if (isPortraitMode) {
-                            emitLog("仪表已主动请求拉流，自动切换横屏并启动视频编码")
-                            setOrientation(false)
-                        } else if (encoder == null) {
-                            val (w, h) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, false)
-                            reconfigureEncoderAndDisplay(w, h, currentFps, currentBitRate, keepDisplay = true)
+                        if (!userRequestedCast && isPortraitMode) {
+                            enableStandbyStream()
+                        } else {
+                            isStandbyCasting = false
+                            surfaceScaler?.setEncoderStandbyBitmap(null)
+                            if (isPortraitMode) {
+                                emitLog("仪表已主动请求拉流，自动切换横屏并启动视频编码")
+                                setOrientation(false)
+                            } else if (encoder == null) {
+                                val (w, h) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, false)
+                                reconfigureEncoderAndDisplay(w, h, currentFps, currentBitRate, keepDisplay = true)
+                            }
+                            requestImmediateKeyFrame()
                         }
-                        requestImmediateKeyFrame()
                         updateState(CastState.STREAMING)
                     } else if (server != null) {
+                        isStandbyCasting = false
+                        surfaceScaler?.setEncoderStandbyBitmap(null)
                         updateState(CastState.READY)
                     }
                 }
@@ -585,7 +625,10 @@ class CastingForegroundService : Service() {
         currentHeight = targetH
 
         val label = if (isPortraitMode) "竖屏" else "横屏"
-        if (isPortraitMode) {
+        if (!isPortraitMode) {
+            isStandbyCasting = false
+            surfaceScaler?.setEncoderStandbyBitmap(null)
+        } else if (!isStandbyCasting) {
             // Pause pushing portrait frames to dashboard to prevent decoder glitch;
             // CarbitServer replies INT_ZERO to keep the connection alive on the last landscape frame.
             server?.clearFrameQueue()
@@ -642,17 +685,29 @@ class CastingForegroundService : Service() {
         val scalerInputSurface = scaler.inputSurface ?: return
 
         val oldEncoder = encoder
-        if (!isPortraitMode) {
+        val needEncoder = !isPortraitMode || isStandbyCasting
+        if (needEncoder) {
             val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
             val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
             val enc = H264SurfaceEncoder(encW, encH, fps, bitRate) { nal, ts, isKeyFrame ->
-                if (!isPortraitMode) {
+                if (!isPortraitMode || isStandbyCasting) {
                     server?.enqueueH264Frame(nal, ts, isKeyFrame)
                 }
             }
             enc.start()
             val encSurface = enc.inputSurface
             if (encSurface != null) {
+                if (isStandbyCasting) {
+                    scaler.setEncoderStandbyBitmap(
+                        StandbyBitmapRenderer.render(
+                            width = encW,
+                            height = encH,
+                            footer = "${getString(R.string.app_name)} · 手机端可安心竖屏选点"
+                        )
+                    )
+                } else {
+                    scaler.setEncoderStandbyBitmap(null)
+                }
                 scaler.setEncoderSurface(encSurface)
                 encoder = enc
                 server?.prepareForKeyFrame()
@@ -662,6 +717,7 @@ class CastingForegroundService : Service() {
                 encoder = null
             }
         } else {
+            scaler.setEncoderStandbyBitmap(null)
             scaler.setEncoderSurface(null)
             encoder = null
         }
@@ -745,6 +801,7 @@ class CastingForegroundService : Service() {
      */
     fun stopCasting(releaseDisplay: Boolean = false, blocking: Boolean = false) {
         userRequestedCast = false
+        isStandbyCasting = false
         cancelAutoReconnect()
         boundHost = null
         linkMissStreak = 0
@@ -752,6 +809,7 @@ class CastingForegroundService : Service() {
         bleManager.stopScanning()
         server?.stop()
         server = null
+        surfaceScaler?.setEncoderStandbyBitmap(null)
         surfaceScaler?.setEncoderSurface(null)
         encoder?.stop()
         encoder = null
@@ -832,9 +890,56 @@ class CastingForegroundService : Service() {
         }
     }
 
+    private fun enableStandbyStream() {
+        isStandbyCasting = true
+        val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
+        val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
+        val scaler = surfaceScaler ?: GlSurfaceScaler(currentWidth, currentHeight).also {
+            surfaceScaler = it
+            it.setPreviewSurface(previewSurface)
+            it.encoderBackpressureCheck = {
+                val s = server
+                s != null && s.isStreaming && s.pendingFrameCount() >= ENCODER_BACKPRESSURE_THRESHOLD
+            }
+        }
+        scaler.setTargetEncoderFps(currentFps)
+        scaler.setEncoderStandbyBitmap(
+            StandbyBitmapRenderer.render(
+                width = encW,
+                height = encH,
+                footer = "${getString(R.string.app_name)} · 手机端可安心竖屏选点"
+            )
+        )
+
+        if (encoder == null) {
+            val enc = H264SurfaceEncoder(encW, encH, currentFps, currentBitRate) { nal, ts, isKeyFrame ->
+                if (!isPortraitMode || isStandbyCasting) {
+                    server?.enqueueH264Frame(nal, ts, isKeyFrame)
+                }
+            }
+            enc.start()
+            val encSurface = enc.inputSurface
+            if (encSurface != null) {
+                scaler.setEncoderSurface(encSurface)
+                encoder = enc
+                server?.prepareForKeyFrame()
+            } else {
+                enc.stop()
+                scaler.setEncoderSurface(null)
+                encoder = null
+            }
+        } else {
+            server?.prepareForKeyFrame()
+        }
+        requestImmediateKeyFrame()
+        emitLog("BLE 预连已向仪表推送固定待机画面 (${encW}x${encH})，手机保持竖屏选点，点击「开始投屏」即可秒切高德")
+    }
+
     private fun notificationTextFor(state: CastState): String = when {
         autoReconnecting && (state == CastState.CONNECTING || state == CastState.READY) ->
             "投屏已断开 · 挂断电话后自动恢复"
+        isStandbyCasting && state == CastState.STREAMING ->
+            "已自动连接仪表（待机画面）· 点开始投屏切高德"
         state == CastState.IDLE -> getString(R.string.notify_idle)
         state == CastState.CONNECTING -> "正在搜索并连接车机…"
         state == CastState.READY -> "协议服务运行中 · 等待仪表拉流"

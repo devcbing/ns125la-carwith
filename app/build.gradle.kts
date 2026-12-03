@@ -36,8 +36,8 @@ android {
         applicationId = "com.ns125la.carwith"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "0.3.9"
+        versionCode = 15
+        versionName = "0.3.10"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -97,8 +97,13 @@ dependencies {
     // JmDNS for _EasyConn._tcp.local. discovery
     implementation("org.jmdns:jmdns:3.5.9")
 
-    // Offline QR code scanner (no Google Play Services required)
-    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Offline QR code scanner: CameraX + bundled ML Kit Barcode Scanning (no GMS required)
+    val cameraxVersion = "1.3.4"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
 
     testImplementation("junit:junit:4.13.2")
 }

@@ -38,6 +38,15 @@ class WifiQrParserTest {
     }
 
     @Test
+    fun parseNwg150CarbitUrlQr() {
+        val raw = "http://www.carbit.com.cn/downsdk/740/741/_sdk?modelid=49905&sn=NFXB&action=9&ssid=NWG150-4ee2e4&pwd=ca656cabc4&auth=wpa2-psk&mac=DC%3A0D%3A30%3A92%3AB1%3AF9&name=NWG150-4ee2e4"
+        val cfg = WifiQrParser.parse(raw)
+        assertEquals("NWG150-4ee2e4", cfg?.ssid)
+        assertEquals("ca656cabc4", cfg?.passphrase)
+        assertNull(cfg?.dashboardIp)
+    }
+
+    @Test
     fun parsePlainTextFallback() {
         val cfg = WifiQrParser.parse("DIRECT-LA-123456\n12345678")
         assertEquals("DIRECT-LA-123456", cfg?.ssid)

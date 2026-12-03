@@ -151,6 +151,12 @@ class VirtualDisplayManager(private val context: Context) {
                 VIRTUAL_DISPLAY_FLAG_TRUSTED or
                 VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP or
                 VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
+            // Without OWN_DISPLAY_GROUP (and without displayGroupName), AOSP / MagicOS attaches
+            // FLAG_NEVER_BLANK to private virtual displays instead of relying on an independent
+            // DisplayGroup (which Honor MagicOS 11 forces back into Group 0).
+            val trustedNoGroupFlags = basePrivateFlags or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED or
+                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
             val untrustedGroupFlags = basePrivateFlags or
                 VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP or
                 VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
@@ -162,24 +168,34 @@ class VirtualDisplayManager(private val context: Context) {
                     m.parameterTypes[0].name == "android.hardware.display.VirtualDisplayConfig"
             } ?: return -1
 
-            // Create a dummy IVirtualDisplayCallback Binder stub
+            val cbInterface = Class.forName("android.hardware.display.IVirtualDisplayCallback")
             val cbStubClass = Class.forName("android.hardware.display.IVirtualDisplayCallback\$Stub")
-            val cbProxy = java.lang.reflect.Proxy.newProxyInstance(
-                cbStubClass.classLoader,
-                arrayOf(Class.forName("android.hardware.display.IVirtualDisplayCallback"))
-            ) { _, method, _ ->
-                when (method.name) {
-                    "asBinder" -> android.os.Binder()
-                    "toString" -> "NS125LA-VirtualDisplayCallback"
-                    "hashCode" -> 0
-                    "equals" -> false
-                    else -> null
+
+            fun newCallback(): Any {
+                return createVirtualDisplayCallbackBinder()
+                    ?: java.lang.reflect.Proxy.newProxyInstance(
+                        cbStubClass.classLoader,
+                        arrayOf(cbInterface)
+                    ) { _, method, _ ->
+                        when (method.name) {
+                            "asBinder" -> android.os.Binder()
+                            "toString" -> "NS125LA-VirtualDisplayCallback"
+                            "hashCode" -> 0
+                            "equals" -> false
+                            else -> null
+                        }
+                    }
+            }
+
+            fun releaseQuietly(cb: Any) {
+                runCatching {
+                    val rel = idm.javaClass.getMethod("releaseVirtualDisplay", cbInterface)
+                    rel.invoke(idm, cb)
                 }
             }
-            // Prefer real Binder subclass of IVirtualDisplayCallback$Stub via anonymous Binder token if needed
-            val realCallback = createVirtualDisplayCallbackBinder() ?: cbProxy
 
-            fun invokeCreate(flags: Int): Int {
+            fun invokeCreate(flags: Int, useGroupName: Boolean): Pair<Int, Any> {
+                val cb = newCallback()
                 val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
                 val builderCtor = builderClass.getConstructor(
                     String::class.java,
@@ -190,11 +206,13 @@ class VirtualDisplayManager(private val context: Context) {
                 val builder = builderCtor.newInstance("NS125LA-CastDisplay", width, height, dpi)
                 builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
                 builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
-                // Also set an explicit displayGroupName when available (Android 14+ hidden API)
-                // as a second hint for LogicalDisplayMapper to assign a dedicated DisplayGroup.
-                runCatching {
-                    builderClass.getMethod("setDisplayGroupName", String::class.java)
-                        .invoke(builder, "NS125LA-CastGroup")
+                if (useGroupName) {
+                    // Also set an explicit displayGroupName when requesting OWN_DISPLAY_GROUP
+                    // as a second hint for LogicalDisplayMapper to assign a dedicated DisplayGroup.
+                    runCatching {
+                        builderClass.getMethod("setDisplayGroupName", String::class.java)
+                            .invoke(builder, "NS125LA-CastGroup")
+                    }
                 }
                 val config = builderClass.getMethod("build").invoke(builder)
 
@@ -202,54 +220,92 @@ class VirtualDisplayManager(private val context: Context) {
                     val pt = createMethod.parameterTypes[idx]
                     when {
                         pt.name == "android.hardware.display.VirtualDisplayConfig" -> config
-                        pt.name == "android.hardware.display.IVirtualDisplayCallback" -> realCallback
+                        pt.name == "android.hardware.display.IVirtualDisplayCallback" -> cb
                         pt == String::class.java -> "com.android.shell"
                         pt == Int::class.javaPrimitiveType -> -1
                         else -> null
                     }
                 }
-                return (createMethod.invoke(idm, *args) as? Int) ?: -1
+                val createdId = (createMethod.invoke(idm, *args) as? Int) ?: -1
+                return createdId to cb
             }
 
+            data class DisplayAttempt(val flags: Int, val useGroupName: Boolean, val tag: String)
+
             val attempts = listOf(
-                trustedPrivateFlags to "NEVER_BLANK+ALWAYS_UNLOCKED",
-                untrustedGroupFlags to "NEVER_BLANK+UNTRUSTED",
-                basePrivateFlags to "NEVER_BLANK+PRIVATE",
-                publicFallbackFlags to "PUBLIC+ALWAYS_UNLOCKED"
+                DisplayAttempt(trustedPrivateFlags, true, "NEVER_BLANK+ALWAYS_UNLOCKED"),
+                DisplayAttempt(trustedNoGroupFlags, false, "NEVER_BLANK+TRUSTED_NO_GROUP"),
+                DisplayAttempt(basePrivateFlags, false, "NEVER_BLANK+PRIVATE"),
+                DisplayAttempt(untrustedGroupFlags, true, "NEVER_BLANK+UNTRUSTED"),
+                DisplayAttempt(publicFallbackFlags, true, "PUBLIC+ALWAYS_UNLOCKED")
             )
-            var newId = -1
+            var chosenId = -1
+            var chosenCallback: Any? = null
             var modeTag = ""
+            var unsafeFallback: DisplayAttempt? = null
+
             for ((index, attempt) in attempts.withIndex()) {
-                val (flags, tag) = attempt
-                newId = runCatching { invokeCreate(flags) }.getOrElse { t ->
+                val created = runCatching { invokeCreate(attempt.flags, attempt.useGroupName) }.getOrElse { t ->
                     val cause = t.cause ?: t
-                    Log.w("VirtualDisplay", "VirtualDisplay attempt $tag failed", cause)
+                    Log.w("VirtualDisplay", "VirtualDisplay attempt ${attempt.tag} failed", cause)
                     onLog?.invoke(
-                        "虚拟屏创建失败 ($tag): ${cause.javaClass.simpleName}: ${cause.message}"
+                        "虚拟屏创建失败 (${attempt.tag}): ${cause.javaClass.simpleName}: ${cause.message}"
                     )
-                    -1
+                    -1 to null
                 }
-                if (newId > 0) {
-                    modeTag = tag
+                val createdId = created.first
+                val createdCb = created.second
+                if (createdId <= 0 || createdCb == null) {
+                    if (index < attempts.lastIndex) {
+                        onLog?.invoke("改为尝试 ${attempts[index + 1].tag}")
+                    }
+                    continue
+                }
+
+                val inspected = inspectDisplayFlags(createdId, attempt.tag)
+                if (inspected == null || inspected.isScreenOffSafe) {
+                    chosenId = createdId
+                    chosenCallback = createdCb
+                    modeTag = attempt.tag
                     break
                 }
+
+                // Confirmed unsafe for screen-off: forced into main Group 0 without FLAG_NEVER_BLANK.
+                if (unsafeFallback == null) {
+                    unsafeFallback = attempt
+                }
+                onLog?.invoke(
+                    "虚拟屏 (${attempt.tag}, id=$createdId) 落入主屏 Group 0 且无 NEVER_BLANK，息屏会被连带 DOZE，释放并尝试下一方案"
+                )
+                releaseQuietly(createdCb)
                 if (index < attempts.lastIndex) {
-                    onLog?.invoke("改为尝试 ${attempts[index + 1].second}")
+                    onLog?.invoke("改为尝试 ${attempts[index + 1].tag}")
                 }
             }
-            if (newId > 0) {
+
+            if (chosenId <= 0 && unsafeFallback != null) {
+                onLog?.invoke("所有候选标志均未获得 NEVER_BLANK 或独立 DisplayGroup，回退使用 ${unsafeFallback.tag}")
+                val fallbackResult = runCatching {
+                    invokeCreate(unsafeFallback.flags, unsafeFallback.useGroupName)
+                }.getOrNull()
+                if (fallbackResult != null && fallbackResult.first > 0) {
+                    chosenId = fallbackResult.first
+                    chosenCallback = fallbackResult.second
+                    modeTag = unsafeFallback.tag
+                    inspectDisplayFlags(chosenId, "$modeTag/fallback")
+                }
+            }
+
+            if (chosenId > 0 && chosenCallback != null) {
                 shizukuDisplayManager = idm
-                shizukuDisplayCallback = realCallback
-                shizukuDisplayId = newId
-                Log.i("VirtualDisplay", "Created privileged VirtualDisplay id=$newId ($modeTag)")
-                onLog?.invoke("已通过 Shizuku 创建特权虚拟屏 (id=$newId, $modeTag)")
-                if (modeTag != attempts.first().second) {
-                    logActualDisplayFlags(newId)
-                }
+                shizukuDisplayCallback = chosenCallback
+                shizukuDisplayId = chosenId
+                Log.i("VirtualDisplay", "Created privileged VirtualDisplay id=$chosenId ($modeTag)")
+                onLog?.invoke("已通过 Shizuku 创建特权虚拟屏 (id=$chosenId, $modeTag)")
             } else {
-                onLog?.invoke("Shizuku 特权虚拟屏返回无效 id=$newId，将降级为普通虚拟屏")
+                onLog?.invoke("Shizuku 特权虚拟屏返回无效 id=$chosenId，将降级为普通虚拟屏")
             }
-            newId
+            chosenId
         } catch (t: Throwable) {
             val cause = t.cause ?: t
             Log.w("VirtualDisplay", "createPrivilegedDisplayViaShizuku failed, falling back", t)
@@ -644,27 +700,31 @@ class VirtualDisplayManager(private val context: Context) {
     }
 
     private fun logActualDisplayFlags(id: Int) {
-        if (id <= 0 || !isShizukuReady()) return
+        inspectDisplayFlags(id, "NORMAL")
+    }
+
+    private fun inspectDisplayFlags(id: Int, modeTag: String): ActualDisplayFlags? {
+        if (id <= 0 || !isShizukuReady()) return null
         val raw = runShizukuCmdWithOutput(
             arrayOf(
                 "sh", "-c",
-                "dumpsys display | grep -E 'NS125LA-CastDisplay|mDisplayId=$id\$|mDisplayGroupId=' | grep -v BrightnessEvent | head -n 20"
+                "dumpsys display | grep -E 'NS125LA-CastDisplay|mDisplayId=$id\$|mDisplayGroupId=' | grep -v BrightnessEvent | head -n 40"
             )
         )
-        val info = raw.lines().firstOrNull { it.contains("NS125LA-CastDisplay") }.orEmpty()
-        if (info.isBlank()) {
-            onLog?.invoke("虚拟屏实际标志 id=$id：dumpsys 未找到该屏")
-            return
+        val parsed = parseActualDisplayFlags(id, raw)
+        if (parsed == null) {
+            onLog?.invoke("虚拟屏实际标志 ($modeTag, id=$id)：dumpsys 未找到该屏")
+            return null
         }
-        fun mark(flag: String) = if (info.contains(flag)) "有" else "无"
-        val group = Regex("mDisplayGroupId=(\\d+)").find(raw)?.groupValues?.getOrNull(1) ?: "未知"
-        val state = Regex("state\\s+([A-Z_]+)").find(info)?.groupValues?.getOrNull(1) ?: "未知"
+        fun yn(v: Boolean) = if (v) "有" else "无"
+        val groupLabel = parsed.groupId?.toString() ?: "未知"
         onLog?.invoke(
-            "虚拟屏实际标志 id=$id state=$state group=$group " +
-                "NEVER_BLANK=${mark("FLAG_NEVER_BLANK")} PRIVATE=${mark("FLAG_PRIVATE")} " +
-                "OWN_GROUP=${mark("FLAG_OWN_DISPLAY_GROUP")} ALWAYS_UNLOCKED=${mark("FLAG_ALWAYS_UNLOCKED")} " +
-                "TRUSTED=${mark("FLAG_TRUSTED")}"
+            "虚拟屏实际标志 ($modeTag, id=$id) state=${parsed.state} group=$groupLabel " +
+                "NEVER_BLANK=${yn(parsed.hasNeverBlank)} PRIVATE=${yn(parsed.hasPrivate)} " +
+                "OWN_GROUP=${yn(parsed.hasOwnGroup)} ALWAYS_UNLOCKED=${yn(parsed.hasAlwaysUnlocked)} " +
+                "TRUSTED=${yn(parsed.hasTrusted)} screenOffSafe=${parsed.isScreenOffSafe}"
         )
+        return parsed
     }
 
     private fun runShizukuCmdWithOutput(cmd: Array<String>): String {
@@ -806,6 +866,48 @@ class VirtualDisplayManager(private val context: Context) {
     }
 
     companion object {
+        internal data class ActualDisplayFlags(
+            val displayId: Int,
+            val state: String,
+            val groupId: Int?,
+            val hasNeverBlank: Boolean,
+            val hasPrivate: Boolean,
+            val hasOwnGroup: Boolean,
+            val hasAlwaysUnlocked: Boolean,
+            val hasTrusted: Boolean
+        ) {
+            /**
+             * Confirmed unsafe only when the system placed our display into main Group 0
+             * AND stripped FLAG_NEVER_BLANK (e.g. Honor MagicOS 11 when OWN_DISPLAY_GROUP is set).
+             */
+            val isScreenOffSafe: Boolean
+                get() = hasNeverBlank || groupId != 0
+        }
+
+        internal fun parseActualDisplayFlags(id: Int, raw: String): ActualDisplayFlags? {
+            val vdLines = raw.lines().filter { it.contains("NS125LA-CastDisplay") }
+            if (vdLines.isEmpty()) return null
+            val deviceLine = vdLines.firstOrNull { it.contains("DisplayDeviceInfo") } ?: vdLines.first()
+            val combined = vdLines.joinToString("\n")
+
+            val groupId = Regex("displayId\\s+$id,\\s*displayGroupId\\s+(\\d+)")
+                .find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: Regex("mDisplayId=$id\\s*\\n(?:[^\\n]*\\n){0,4}?\\s*mDisplayGroupId=(\\d+)")
+                    .find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+            val state = Regex("state\\s+([A-Z_]+)").find(deviceLine)?.groupValues?.getOrNull(1) ?: "未知"
+            return ActualDisplayFlags(
+                displayId = id,
+                state = state,
+                groupId = groupId,
+                hasNeverBlank = combined.contains("FLAG_NEVER_BLANK"),
+                hasPrivate = combined.contains("FLAG_PRIVATE"),
+                hasOwnGroup = combined.contains("FLAG_OWN_DISPLAY_GROUP"),
+                hasAlwaysUnlocked = combined.contains("FLAG_ALWAYS_UNLOCKED"),
+                hasTrusted = combined.contains("FLAG_TRUSTED")
+            )
+        }
+
         fun describeDevice(): String {
             val extras = listOf(
                 "hw_sc.build.platform.version",

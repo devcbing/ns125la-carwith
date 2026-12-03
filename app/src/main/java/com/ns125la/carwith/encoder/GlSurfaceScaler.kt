@@ -59,6 +59,8 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     private var overlayTexLoc = -1
     private var overlayActive = false
     private var overlayAspect = 112f / 640f
+    private var standbyTexId = 0
+    private var standbyActive = false
     private val overlayVertexBuffer: FloatBuffer = createFloatBuffer(FloatArray(8))
     private val overlayTexCoordBuffer: FloatBuffer = createFloatBuffer(
         floatArrayOf(
@@ -85,9 +87,10 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
             val nowNs = System.nanoTime()
             val idleNs = nowNs - lastEncoderDrawNs
             val underBackpressure = encoderBackpressureCheck?.invoke() == true
-            if (hasFrame && !underBackpressure && idleNs >= KEEPALIVE_IDLE_THRESHOLD_NS) {
+            val canDraw = standbyActive || hasFrame
+            if (canDraw && !underBackpressure && idleNs >= KEEPALIVE_IDLE_THRESHOLD_NS) {
                 val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
-                if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+                if (drawToEncoderSurface(ptsNs)) {
                     lastEncoderDrawNs = nowNs
                     lastEncoderPtsNs = ptsNs
                 } else {
@@ -162,10 +165,11 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     fun requestRedrawToEncoder() {
         if (released.get()) return
         glHandler.post {
-            if (released.get() || !hasFrame || encoderEglSurface == EGL14.EGL_NO_SURFACE) return@post
+            val canDraw = standbyActive || hasFrame
+            if (released.get() || !canDraw || encoderEglSurface == EGL14.EGL_NO_SURFACE) return@post
             val nowNs = System.nanoTime()
             val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
-            if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+            if (drawToEncoderSurface(ptsNs)) {
                 lastEncoderDrawNs = nowNs
                 lastEncoderPtsNs = ptsNs
             } else {
@@ -173,6 +177,54 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                 encoderEglSurface = EGL14.EGL_NO_SURFACE
             }
             makePbufferCurrent()
+        }
+    }
+
+    /**
+     * Switches the H.264 encoder output to a static standby bitmap (e.g. after BLE auto-connect
+     * before the user taps "Start Cast"), while keeping the local phone preview displaying the
+     * live VirtualDisplay untouched. Pass null to immediately resume streaming the VirtualDisplay.
+     */
+    fun setEncoderStandbyBitmap(bitmap: Bitmap?) {
+        if (released.get()) {
+            bitmap?.recycle()
+            return
+        }
+        glHandler.post {
+            try {
+                if (released.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return@post
+                makePbufferCurrent()
+                if (bitmap != null) {
+                    if (standbyTexId == 0) {
+                        val ids = IntArray(1)
+                        GLES20.glGenTextures(1, ids, 0)
+                        standbyTexId = ids[0]
+                    }
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, standbyTexId)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                    standbyActive = true
+                } else {
+                    standbyActive = false
+                }
+                if (encoderEglSurface != EGL14.EGL_NO_SURFACE && (standbyActive || hasFrame)) {
+                    val nowNs = System.nanoTime()
+                    val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
+                    if (drawToEncoderSurface(ptsNs)) {
+                        lastEncoderDrawNs = nowNs
+                        lastEncoderPtsNs = ptsNs
+                    } else {
+                        destroySurface(encoderEglSurface)
+                        encoderEglSurface = EGL14.EGL_NO_SURFACE
+                    }
+                    makePbufferCurrent()
+                }
+            } finally {
+                runCatching { bitmap?.recycle() }
+            }
         }
     }
 
@@ -219,10 +271,10 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                 previewEglSurface = EGL14.EGL_NO_SURFACE
             }
         }
-        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+        if (encoderEglSurface != EGL14.EGL_NO_SURFACE && (standbyActive || hasFrame)) {
             val nowNs = System.nanoTime()
             val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
-            if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+            if (drawToEncoderSurface(ptsNs)) {
                 lastEncoderDrawNs = nowNs
                 lastEncoderPtsNs = ptsNs
             } else {
@@ -256,11 +308,11 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
             encoderEglSurface = EGL14.EGL_NO_SURFACE
             if (surface != null && surface.isValid) {
                 encoderEglSurface = createWindowSurface(surface)
-                if (hasFrame && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+                if ((standbyActive || hasFrame) && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
                     val nowNs = System.nanoTime()
                     val ts = surfaceTexture?.timestamp ?: nowNs
-                    val ptsNs = maxOf(if (ts > 0L) ts else nowNs, lastEncoderPtsNs + 1_000_000L)
-                    if (drawToSurface(encoderEglSurface, presentationTimeNs = ptsNs)) {
+                    val ptsNs = maxOf(if (!standbyActive && ts > 0L) ts else nowNs, lastEncoderPtsNs + 1_000_000L)
+                    if (drawToEncoderSurface(ptsNs)) {
                         lastEncoderDrawNs = nowNs
                         lastEncoderPtsNs = ptsNs
                     }
@@ -300,6 +352,11 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                     GLES20.glDeleteTextures(1, intArrayOf(overlayTexId), 0)
                     overlayTexId = 0
                 }
+                if (standbyTexId != 0) {
+                    GLES20.glDeleteTextures(1, intArrayOf(standbyTexId), 0)
+                    standbyTexId = 0
+                }
+                standbyActive = false
                 if (program != 0) {
                     GLES20.glDeleteProgram(program)
                     program = 0
@@ -414,7 +471,7 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                 previewEglSurface = EGL14.EGL_NO_SURFACE
             }
         }
-        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+        if (!standbyActive && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             val nowNs = System.nanoTime()
             val elapsedNs = nowNs - lastEncoderDrawNs
             val underBackpressure = encoderBackpressureCheck?.invoke() == true
@@ -432,6 +489,51 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
             }
         }
         makePbufferCurrent()
+    }
+
+    private fun drawToEncoderSurface(presentationTimeNs: Long): Boolean {
+        return if (standbyActive && standbyTexId != 0 && overlayProgram != 0) {
+            drawStandbyToSurface(encoderEglSurface, presentationTimeNs)
+        } else {
+            drawToSurface(encoderEglSurface, presentationTimeNs)
+        }
+    }
+
+    private fun drawStandbyToSurface(target: EGLSurface, presentationTimeNs: Long): Boolean {
+        if (!EGL14.eglMakeCurrent(eglDisplay, target, target, eglContext)) {
+            return false
+        }
+        val dims = IntArray(2)
+        EGL14.eglQuerySurface(eglDisplay, target, EGL14.EGL_WIDTH, dims, 0)
+        EGL14.eglQuerySurface(eglDisplay, target, EGL14.EGL_HEIGHT, dims, 1)
+        val w = dims[0]
+        val h = dims[1]
+        if (w <= 0 || h <= 0) return true
+
+        GLES20.glViewport(0, 0, w, h)
+        GLES20.glUseProgram(overlayProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, standbyTexId)
+
+        GLES20.glEnableVertexAttribArray(overlayPosLoc)
+        GLES20.glVertexAttribPointer(overlayPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+        GLES20.glEnableVertexAttribArray(overlayTexLoc)
+        GLES20.glVertexAttribPointer(overlayTexLoc, 2, GLES20.GL_FLOAT, false, 0, overlayTexCoordBuffer)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES20.glDisableVertexAttribArray(overlayPosLoc)
+        GLES20.glDisableVertexAttribArray(overlayTexLoc)
+
+        if (overlayActive && overlayTexId != 0 && overlayProgram != 0) {
+            drawOverlayBanner(w, h)
+        }
+
+        if (presentationTimeNs > 0L) {
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, target, presentationTimeNs)
+        }
+        return EGL14.eglSwapBuffers(eglDisplay, target)
     }
 
     private fun drawToSurface(target: EGLSurface, presentationTimeNs: Long): Boolean {

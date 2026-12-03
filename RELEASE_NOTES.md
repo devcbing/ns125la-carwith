@@ -1,16 +1,21 @@
-## Moto Hi v0.3.9
+## Moto Hi v0.3.10
 
-面向 **新大洲本田 TFT 彩屏仪表车型** 的轻量级 Android 无线投屏工具（已实车验证 **2025 款 NS125LA**，理论支持 **NS150LA / NS150GX** 等同系采用亿连 CarbitLink 协议的车型）。
+面向 **新大洲本田 / 五羊本田 TFT 彩屏仪表车型** 的轻量级 Android 无线投屏工具（已实车验证 **2025 款 NS125LA**，兼容 **NS150LA / NS150GX / NWG150** 等同系采用亿连 CarbitLink 协议的车型）。
 
-### 本次版本更新亮点（v0.3.9）
+### 本次版本更新亮点（v0.3.10）
 
-- **华为鸿蒙息屏数分钟后投屏断开**：
-  - 鸿蒙 shell 没有 `ADD_TRUSTED_DISPLAY`，原先带 `FLAG_TRUSTED` 的虚拟屏创建会失败，并降级成没有 `NEVER_BLANK` 的普通虚拟屏，主屏休眠数分钟后虚拟屏被一起关掉。
-  - 创建失败后依次去掉 `TRUSTED`、独立 DisplayGroup 和 `ALWAYS_UNLOCKED`，仍尽量建成私有屏，让系统自动加上 `NEVER_BLANK`。荣耀、小米等原本就能创建成功的机型路径不变。
-- **排查日志**：
-  - 启动和上报里带上鸿蒙 / EMUI 版本号；回退创建后读取系统里的实际虚拟屏标志，便于确认 `NEVER_BLANK` 是否生效。
+- **全新离线扫码引擎（CameraX + ML Kit 内置版）**：
+  - 替换原 ZXing 扫码器为 CameraX + ML Kit 离线内置模型（不依赖 Google Play 服务），大幅提升高密度、极窄白边、背光过曝仪表二维码（如五羊本田 NWG150）的识别速度与成功率。
+  - 扫码界面支持点击屏幕对焦测光、双指缩放、手电筒开关以及**相册选图识码**（自动补白边重试）。
+- **新车型 NWG150 热点直连优化**：
+  - 针对非 `DIRECT-` 开头的车机热点（如 `NWG150-*`）跳过 6 秒 Wi-Fi Direct 空等，直接连接车机热点，并补充 BLE 设备名识别。
+- **预连待机画面与虚拟屏稳定性增强**：
+  - 预连就绪期间推送清晰待机封面，用户点击开始投屏后无缝切回高德导航；持续优化不同 Android 版本的虚拟屏创建与保活。
 
-### 历史版本更新亮点（v0.3.0 ~ v0.3.8）
+### 历史版本更新亮点（v0.3.0 ~ v0.3.9）
+
+- **华为鸿蒙息屏数分钟后投屏断开修复（v0.3.9）**：
+  - 鸿蒙 shell 没有 `ADD_TRUSTED_DISPLAY`，创建失败后依次去掉 `TRUSTED`、独立 DisplayGroup 和 `ALWAYS_UNLOCKED`，仍尽量建成私有屏让系统自动加上 `NEVER_BLANK`，并在日志中记录鸿蒙 / EMUI 版本与实际虚拟屏标志。
 
 - **荣耀 MagicOS 等机型息屏后画面变暗定格专项修复（v0.3.8）**：
   - Shizuku 特权虚拟屏默认改用 `FLAG_PRIVATE + FLAG_NEVER_BLANK + FLAG_OWN_DISPLAY_GROUP + FLAG_ALWAYS_UNLOCKED`（并附带 `displayGroupName`），即使 ROM 将虚拟屏强行归入主屏 `DisplayGroup 0`，`FLAG_NEVER_BLANK` 也能避免息屏时虚拟屏被连带拉入 `DOZE` 挂起。

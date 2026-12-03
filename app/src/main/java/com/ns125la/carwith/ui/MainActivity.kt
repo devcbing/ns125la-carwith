@@ -30,8 +30,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.config.WifiQrParser
@@ -74,8 +72,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
-        val raw = result.contents ?: return@registerForActivityResult
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val raw = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_RESULT)
+            ?: return@registerForActivityResult
         handleScannedWifiAndConnect(raw)
     }
 
@@ -233,7 +235,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnToggleCast.setOnClickListener {
             val svc = castService ?: return@setOnClickListener
             val isPreConnectedPortrait =
-                svc.castState == CastingForegroundService.CastState.READY && svc.isPortraitMode
+                (svc.castState == CastingForegroundService.CastState.READY && svc.isPortraitMode) ||
+                    (svc.castState == CastingForegroundService.CastState.STREAMING && svc.isStandbyCasting)
             val isWorking = !isPreConnectedPortrait && (
                 svc.castState == CastingForegroundService.CastState.CONNECTING ||
                     svc.castState == CastingForegroundService.CastState.READY ||
@@ -467,7 +470,8 @@ class MainActivity : AppCompatActivity() {
         binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(dotColor)
 
         val isPreConnectedPortrait =
-            state == CastingForegroundService.CastState.READY && castService?.isPortraitMode == true
+            (state == CastingForegroundService.CastState.READY && castService?.isPortraitMode == true) ||
+                (state == CastingForegroundService.CastState.STREAMING && castService?.isStandbyCasting == true)
         if (isWorking && !isPreConnectedPortrait) {
             if (state == CastingForegroundService.CastState.STREAMING) {
                 binding.btnToggleCast.setText(R.string.action_stop_cast)
@@ -549,15 +553,12 @@ class MainActivity : AppCompatActivity() {
             cameraPermLauncher.launch(Manifest.permission.CAMERA)
             return
         }
-        val options = ScanOptions().apply {
-            setCaptureActivity(QrScanActivity::class.java)
-            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("请对准仪表 Wi-Fi 二维码，扫完即自动保存并连接")
-            setBeepEnabled(true)
-            setOrientationLocked(true)
-            setBarcodeImageEnabled(false)
-        }
-        qrScanLauncher.launch(options)
+        qrScanLauncher.launch(
+            QrScanActivity.createIntent(
+                this,
+                "请对准仪表 Wi-Fi 二维码，扫完即自动保存并连接"
+            )
+        )
     }
 
     private fun showScanRequiredDialog() {

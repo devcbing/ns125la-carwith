@@ -23,8 +23,6 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.config.WifiQrParser
@@ -76,8 +74,12 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
-        val raw = result.contents ?: return@registerForActivityResult
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val raw = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_RESULT)
+            ?: return@registerForActivityResult
         handleScannedWifiQr(raw)
     }
 
@@ -378,15 +380,12 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun launchWifiQrScanner() {
-        val options = ScanOptions().apply {
-            setCaptureActivity(QrScanActivity::class.java)
-            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("请对准仪表上的 Wi-Fi 二维码")
-            setBeepEnabled(true)
-            setOrientationLocked(true)
-            setBarcodeImageEnabled(false)
-        }
-        qrScanLauncher.launch(options)
+        qrScanLauncher.launch(
+            QrScanActivity.createIntent(
+                this,
+                "请对准仪表上的 Wi-Fi 二维码"
+            )
+        )
     }
 
     private fun handleScannedWifiQr(raw: String) {

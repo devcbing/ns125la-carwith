@@ -25,7 +25,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
-import com.ns125la.carwith.config.WifiQrParser
 import com.ns125la.carwith.databinding.ActivitySettingsBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.net.PortalApiClient
@@ -61,26 +60,6 @@ class SettingsActivity : AppCompatActivity() {
             castService?.startBleAutoPreConnect()
             Toast.makeText(this, "权限已授予", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private val cameraPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        updateAllPermissionStates()
-        if (granted) {
-            launchWifiQrScanner()
-        } else {
-            Toast.makeText(this, "需要相机权限才能扫描仪表 Wi-Fi 二维码", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private val qrScanLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode != RESULT_OK) return@registerForActivityResult
-        val raw = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_RESULT)
-            ?: return@registerForActivityResult
-        handleScannedWifiQr(raw)
     }
 
     private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
@@ -159,24 +138,12 @@ class SettingsActivity : AppCompatActivity() {
             binding.layoutVehicleInfo.visibility = View.GONE
             binding.tvVehicleEmptyHint.visibility = View.VISIBLE
         }
-        binding.swAutoPreConnect.isChecked = prefs.autoPreConnect
-        binding.swPreferWifiP2p.isChecked = prefs.preferWifiP2p
         binding.swPushWechat.isChecked = prefs.pushWechatNotify
         binding.swPushCall.isChecked = prefs.pushCallNotify
     }
 
     private fun setupClicks() {
         binding.btnBack.setOnClickListener { finish() }
-
-        binding.btnScanWifiQr.setOnClickListener {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                launchWifiQrScanner()
-            } else {
-                cameraPermLauncher.launch(Manifest.permission.CAMERA)
-            }
-        }
 
         binding.btnPermShizuku.setOnClickListener {
             if (displayHelper.isShizukuReady()) {
@@ -217,21 +184,6 @@ class SettingsActivity : AppCompatActivity() {
             requestIgnoreBatteryOptimizations()
         }
 
-        binding.swAutoPreConnect.setOnCheckedChangeListener { _, isChecked ->
-            prefs.autoPreConnect = isChecked
-            if (isChecked) {
-                castService?.startBleAutoPreConnect()
-            } else {
-                castService?.stopBleAutoPreConnect()
-            }
-            castService?.appendExternalLog("BLE 感知自动预连 -> ${if (isChecked) "开启" else "关闭"}")
-        }
-
-        binding.swPreferWifiP2p.setOnCheckedChangeListener { _, isChecked ->
-            prefs.preferWifiP2p = isChecked
-            castService?.appendExternalLog("原生 Wi-Fi Direct 直连 -> ${if (isChecked) "开启" else "关闭"}")
-        }
-
         binding.btnResetDisplay.setOnClickListener {
             castService?.resetVirtualDisplay()
             castService?.launchAmapOnVirtualDisplay()
@@ -240,6 +192,15 @@ class SettingsActivity : AppCompatActivity() {
 
         binding.btnScreenOffDiag.setOnClickListener {
             startScreenOffDiagnostic()
+        }
+
+        binding.btnProbeDashboard.setOnClickListener {
+            val ok = castService?.probeDashboardCapabilities() == true
+            if (ok) {
+                Toast.makeText(this, "已发送仪表能力探测请求，请查看下方日志输出", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(this, "当前未连接到车机，请先连上车机后再探测", Toast.LENGTH_SHORT).show()
+            }
         }
 
         binding.btnOpenGuide.setOnClickListener {
@@ -377,51 +338,6 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
         castService?.appendExternalLog("已请求忽略电池优化（后台保活）")
-    }
-
-    private fun launchWifiQrScanner() {
-        qrScanLauncher.launch(
-            QrScanActivity.createIntent(
-                this,
-                "请对准仪表上的 Wi-Fi 二维码"
-            )
-        )
-    }
-
-    private fun handleScannedWifiQr(raw: String) {
-        val parsed = WifiQrParser.parse(raw)
-        if (parsed == null) {
-            castService?.appendExternalLog("扫码未能识别 Wi-Fi 信息，原始内容: $raw")
-            AlertDialog.Builder(this)
-                .setTitle("未识别到 Wi-Fi 信息")
-                .setMessage("扫描到的内容：\n$raw\n\n未匹配到标准 Wi-Fi / 车机热点格式。")
-                .setPositiveButton("复制内容") { _, _ ->
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("Scanned QR", raw))
-                    Toast.makeText(this, "已复制扫码内容", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("关闭", null)
-                .show()
-            return
-        }
-
-        prefs.ssid = parsed.ssid
-        parsed.passphrase?.let { prefs.passphrase = it }
-        parsed.dashboardIp?.let { prefs.dashboardIp = it }
-        loadSavedConfig()
-
-        if (prefs.autoPreConnect) {
-            castService?.stopBleAutoPreConnect()
-            castService?.startBleAutoPreConnect()
-        }
-
-        val summary = buildString {
-            append("SSID=").append(prefs.ssid)
-            if (parsed.passphrase != null) append(", 密码已更新")
-            if (parsed.dashboardIp != null) append(", IP=").append(prefs.dashboardIp)
-        }
-        castService?.appendExternalLog("扫码已覆盖车机 Wi-Fi 配置: $summary")
-        Toast.makeText(this, "已扫码覆盖 Wi-Fi：${prefs.ssid}", Toast.LENGTH_LONG).show()
     }
 
     private fun getAppVersionName(): String {
@@ -694,7 +610,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun scrollLogsToBottom() {
         binding.scrollLogs.post {
-            binding.scrollLogs.fullScroll(View.FOCUS_DOWN)
+            binding.scrollLogs.scrollTo(0, binding.tvLog.bottom)
         }
     }
 

@@ -29,11 +29,13 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.config.WifiQrParser
 import com.ns125la.carwith.databinding.ActivityMainBinding
+import com.ns125la.carwith.databinding.DialogVehicleActionsBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.service.CastingForegroundService
 import rikka.shizuku.Shizuku
@@ -147,11 +149,6 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
-        binding.tvHeaderTitle.visibility = if (resources.getBoolean(R.bool.show_header_title)) {
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
 
         prefs = AppPrefs(this)
         displayHelper = VirtualDisplayManager(this)
@@ -224,20 +221,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupClicks() {
         binding.layoutConnectionStatus.setOnClickListener {
-            handleConnectionStatusClick()
-        }
-        binding.btnConnectVehicle.setOnClickListener {
-            handleConnectionStatusClick()
-        }
-
-        binding.btnScanConnect.setOnClickListener {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                launchWifiQrScanner()
-            } else {
-                cameraPermLauncher.launch(Manifest.permission.CAMERA)
-            }
+            showVehicleActionsSheet()
         }
 
         binding.btnSettings.setOnClickListener {
@@ -250,7 +234,7 @@ class MainActivity : AppCompatActivity() {
                 svc.pauseCasting()
             } else {
                 if (!prefs.hasVehicleConfig) {
-                    showScanRequiredDialog()
+                    showVehicleActionsSheet()
                     return@setOnClickListener
                 }
                 svc.startCasting(prefs.dashboardIp, prefs.ssid, prefs.passphrase)
@@ -267,58 +251,146 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleConnectionStatusClick() {
-        val svc = castService ?: return
-        when (svc.connectionState) {
+    private fun showVehicleActionsSheet() {
+        val svc = castService
+        val connState = svc?.connectionState ?: CastingForegroundService.ConnectionState.DISCONNECTED
+        val isAutoReconnecting = svc?.isAutoReconnecting == true
+        val isCastingNav = svc?.mirrorMode == CastingForegroundService.MirrorMode.CASTING
+        val hasConfig = prefs.hasVehicleConfig
+        val vehicleName = svc?.vehicleDisplayName ?: resolveLocalVehicleName()
+
+        val dialog = BottomSheetDialog(this)
+        val sheetBinding = DialogVehicleActionsBinding.inflate(layoutInflater)
+        dialog.setContentView(sheetBinding.root)
+        dialog.setOnShowListener {
+            dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+                ?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        }
+
+        val dotColorRes = when (connState) {
+            CastingForegroundService.ConnectionState.CONNECTED -> R.color.status_green
+            CastingForegroundService.ConnectionState.CONNECTING -> R.color.status_amber
+            CastingForegroundService.ConnectionState.ERROR -> R.color.brand_red
+            CastingForegroundService.ConnectionState.DISCONNECTED ->
+                if (!hasConfig) R.color.status_amber else R.color.accent_cyan
+        }
+        sheetBinding.viewSheetDot.backgroundTintList =
+            ColorStateList.valueOf(ContextCompat.getColor(this, dotColorRes))
+
+        if (!hasConfig) {
+            sheetBinding.tvSheetTitle.text = "绑定车机"
+            sheetBinding.tvSheetSubtitle.text = "打开仪表投屏/连接界面，扫码即可自动保存并连接，也可前往设置手动填写。"
+            sheetBinding.layoutSheetVehicleInfo.visibility = View.GONE
+
+            sheetBinding.btnSheetPrimary.visibility = View.VISIBLE
+            sheetBinding.btnSheetPrimary.text = "扫码绑定车机"
+            sheetBinding.btnSheetPrimary.setIconResource(R.drawable.ic_qr_scan)
+            sheetBinding.btnSheetPrimary.iconGravity = com.google.android.material.button.MaterialButton.ICON_GRAVITY_TEXT_START
+            sheetBinding.btnSheetPrimary.iconPadding = (8 * resources.displayMetrics.density).roundToInt()
+            sheetBinding.btnSheetPrimary.iconTint = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.white))
+            sheetBinding.btnSheetPrimary.setOnClickListener {
+                dialog.dismiss()
+                launchWifiQrScanner()
+            }
+
+            sheetBinding.btnSheetSecondary.visibility = View.VISIBLE
+            sheetBinding.btnSheetSecondary.text = "手动配置连接"
+            sheetBinding.btnSheetSecondary.icon = null
+            sheetBinding.btnSheetSecondary.setOnClickListener {
+                dialog.dismiss()
+                startActivity(Intent(this, SettingsActivity::class.java))
+            }
+
+            sheetBinding.btnSheetDanger.visibility = View.GONE
+            dialog.show()
+            return
+        }
+
+        sheetBinding.tvSheetTitle.text = vehicleName
+        sheetBinding.layoutSheetVehicleInfo.visibility = View.VISIBLE
+        sheetBinding.tvSheetSsid.text = prefs.ssid
+
+        when (connState) {
             CastingForegroundService.ConnectionState.DISCONNECTED,
             CastingForegroundService.ConnectionState.ERROR -> {
-                if (!prefs.hasVehicleConfig) {
-                    showScanRequiredDialog()
+                sheetBinding.tvSheetSubtitle.text = if (connState == CastingForegroundService.ConnectionState.ERROR) {
+                    "上次连接未成功，请确认车辆已通电，点击下方立即重连或重新扫码。"
                 } else {
-                    svc.connectDashboard(
+                    "车辆通电并靠近后会自动连接，也可以现在手动发起连接。"
+                }
+
+                sheetBinding.btnSheetPrimary.visibility = View.VISIBLE
+                sheetBinding.btnSheetPrimary.icon = null
+                sheetBinding.btnSheetPrimary.text = if (connState == CastingForegroundService.ConnectionState.ERROR) {
+                    "重新连接"
+                } else {
+                    "手动连接"
+                }
+                sheetBinding.btnSheetPrimary.setOnClickListener {
+                    dialog.dismiss()
+                    svc?.connectDashboard(
                         dashboardIp = prefs.dashboardIp,
                         ssid = prefs.ssid,
                         passphrase = prefs.passphrase,
                         autoStartCast = false
                     )
-                    Toast.makeText(this, "正在连接车机（连上后默认显示屏保）", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "正在连接车机…", Toast.LENGTH_SHORT).show()
                 }
+
+                sheetBinding.btnSheetSecondary.visibility = View.VISIBLE
+                sheetBinding.btnSheetSecondary.text = "扫码更换车机"
+                sheetBinding.btnSheetSecondary.setIconResource(R.drawable.ic_qr_scan)
+                sheetBinding.btnSheetSecondary.setOnClickListener {
+                    dialog.dismiss()
+                    launchWifiQrScanner()
+                }
+
+                sheetBinding.btnSheetDanger.visibility = View.GONE
             }
+
             CastingForegroundService.ConnectionState.CONNECTING -> {
-                MaterialAlertDialogBuilder(this)
-                    .setTitle(if (svc.isAutoReconnecting) "正在自动重连车机" else "正在连接车机")
-                    .setMessage("是否取消当前连接？")
-                    .setPositiveButton("取消连接") { _, _ ->
-                        svc.disconnectDashboard()
-                    }
-                    .setNegativeButton("继续等待", null)
-                    .show()
-            }
-            CastingForegroundService.ConnectionState.CONNECTED -> {
-                val modeDesc = if (svc.mirrorMode == CastingForegroundService.MirrorMode.CASTING) {
-                    "当前正在投屏高德导航"
+                sheetBinding.tvSheetSubtitle.text = if (isAutoReconnecting) {
+                    "正在自动重新连接车机，请稍候或取消当前连接。"
                 } else {
-                    "当前车机处于动态屏保待机"
+                    "正在建立车机无线连接，连上后将自动进入仪表屏保。"
                 }
-                MaterialAlertDialogBuilder(this)
-                    .setTitle("车机已连接")
-                    .setMessage("$modeDesc。\n断开后车机将结束本次投屏会话，本地高德预览仍会保留。")
-                    .setPositiveButton("断开连接") { _, _ ->
-                        svc.disconnectDashboard()
-                    }
-                    .setNeutralButton("重新连接") { _, _ ->
-                        svc.disconnectDashboard()
-                        svc.connectDashboard(
-                            dashboardIp = prefs.dashboardIp,
-                            ssid = prefs.ssid,
-                            passphrase = prefs.passphrase,
-                            autoStartCast = false
-                        )
-                    }
-                    .setNegativeButton("关闭", null)
-                    .show()
+
+                sheetBinding.btnSheetPrimary.visibility = View.GONE
+                sheetBinding.btnSheetSecondary.visibility = View.GONE
+                sheetBinding.btnSheetDanger.visibility = View.VISIBLE
+                sheetBinding.btnSheetDanger.text = "取消连接"
+                sheetBinding.btnSheetDanger.setOnClickListener {
+                    dialog.dismiss()
+                    svc?.disconnectDashboard()
+                }
+            }
+
+            CastingForegroundService.ConnectionState.CONNECTED -> {
+                sheetBinding.tvSheetSubtitle.text = if (isCastingNav) {
+                    "车机已连接，当前正在向仪表投送高德导航。"
+                } else {
+                    "车机已连接，当前仪表处于纯黑屏保待机状态。"
+                }
+
+                sheetBinding.btnSheetPrimary.visibility = View.GONE
+                sheetBinding.btnSheetSecondary.visibility = View.VISIBLE
+                sheetBinding.btnSheetSecondary.text = "扫码切换车机"
+                sheetBinding.btnSheetSecondary.setIconResource(R.drawable.ic_qr_scan)
+                sheetBinding.btnSheetSecondary.setOnClickListener {
+                    dialog.dismiss()
+                    launchWifiQrScanner()
+                }
+
+                sheetBinding.btnSheetDanger.visibility = View.VISIBLE
+                sheetBinding.btnSheetDanger.text = "断开连接"
+                sheetBinding.btnSheetDanger.setOnClickListener {
+                    dialog.dismiss()
+                    svc?.disconnectDashboard()
+                }
             }
         }
+
+        dialog.show()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -387,60 +459,51 @@ class MainActivity : AppCompatActivity() {
         val density = resources.displayMetrics.density
         val videoRatio = videoW.toFloat() / videoH.toFloat()
 
-        // Reserve space for the coupled action dock (56dp) + gap (12dp)
-        val dockAndGap = (68 * density).roundToInt()
-        val maxCardW = if (isPortrait) stageW else (stageW * 0.96f).roundToInt()
-        val maxCardH = if (isPortrait) {
-            (stageH - dockAndGap).coerceAtLeast(1)
+        // Unified 16dp content column: Card 2 always matches full stage width (equal to Card 1 & Dock)
+        val targetW: Int = stageW
+        val targetH: Int = if (isPortrait) {
+            castService?.updatePortraitViewportSize(stageW, stageH)
+            stageH
         } else {
-            ((stageH - dockAndGap) * 0.58f).roundToInt().coerceAtLeast(1)
+            (stageW / videoRatio).roundToInt().coerceIn(1, stageH)
         }
 
-        val targetW: Int
-        val targetH: Int
-        if (maxCardW.toFloat() / maxCardH.toFloat() > videoRatio) {
-            targetH = maxCardH
-            targetW = (maxCardH * videoRatio).roundToInt().coerceAtLeast(1)
-        } else {
-            targetW = maxCardW
-            targetH = (maxCardW / videoRatio).roundToInt().coerceAtLeast(1)
-        }
-
+        val cardGravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         val lp = binding.previewCard.layoutParams as? FrameLayout.LayoutParams
-            ?: FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
+            ?: FrameLayout.LayoutParams(targetW, targetH, cardGravity)
 
         val shadowInset = (14 * density).roundToInt()
         val shadowW = (targetW - shadowInset * 2).coerceAtLeast(1)
         val shadowH = (targetH - (8 * density).roundToInt()).coerceAtLeast(1)
         val shadowLp = binding.viewFloatingShadow.layoutParams as? FrameLayout.LayoutParams
-            ?: FrameLayout.LayoutParams(shadowW, shadowH, Gravity.CENTER)
+            ?: FrameLayout.LayoutParams(shadowW, shadowH, cardGravity)
 
-        if (lp.width != targetW || lp.height != targetH) {
+        if (lp.width != targetW || lp.height != targetH || lp.gravity != cardGravity) {
             if (animate) {
                 TransitionManager.beginDelayedTransition(binding.previewStage)
             }
             lp.width = targetW
             lp.height = targetH
-            lp.gravity = Gravity.CENTER
+            lp.gravity = cardGravity
             binding.previewCard.layoutParams = lp
 
             shadowLp.width = shadowW
             shadowLp.height = shadowH
-            shadowLp.gravity = Gravity.CENTER
+            shadowLp.gravity = cardGravity
             binding.viewFloatingShadow.layoutParams = shadowLp
         }
 
-        val dur = if (animate) 220L else 0L
-        val groupShiftY = if (isPortrait) 0f else -stageH * 0.09f
-        binding.previewCardWrapper.animate().translationY(groupShiftY).setDuration(dur).start()
-        binding.viewFloatingShadow.translationY = 14 * density
-        binding.layoutActionDock.animate().translationY(groupShiftY).setDuration(dur).start()
+        binding.previewCardWrapper.translationY = 0f
+        binding.viewFloatingShadow.translationY = 12 * density
 
-        // Match bottom action dock width to previewCard width for clean visual alignment
-        val dockLp = binding.layoutActionDock.layoutParams
-        if (dockLp.width != targetW) {
-            dockLp.width = targetW
-            binding.layoutActionDock.layoutParams = dockLp
+        val dockShiftY = if (isPortrait) 0f else -(stageH - targetH).coerceAtLeast(0).toFloat()
+        val targetBgAlpha = if (isPortrait) 0.35f else 1.0f
+        if (animate) {
+            binding.layoutActionDock.animate().translationY(dockShiftY).setDuration(260L).start()
+            binding.ridingSceneBg.animate().alpha(targetBgAlpha).setDuration(260L).start()
+        } else {
+            binding.layoutActionDock.translationY = dockShiftY
+            binding.ridingSceneBg.alpha = targetBgAlpha
         }
     }
 
@@ -497,104 +560,96 @@ class MainActivity : AppCompatActivity() {
         val isAutoReconnecting = svc?.isAutoReconnecting == true
         val isBleScanning = svc?.isBleScanning == true
         val isBlePreConnecting = svc?.isBlePreConnecting == true
+        val isCastingNav = mirrorMode == CastingForegroundService.MirrorMode.CASTING
+        val vehicleName = svc?.vehicleDisplayName?.takeIf { prefs.hasVehicleConfig }
+            ?: resolveLocalVehicleName()
 
         val dotColorRes: Int
-        val connLabel: String
+        val titleText: String
+        val subtitleText: String
+
         when (connState) {
+            CastingForegroundService.ConnectionState.CONNECTED -> {
+                dotColorRes = R.color.status_green
+                titleText = vehicleName
+                subtitleText = when {
+                    isCastingNav && svc?.isPortraitMode == true -> "已连接 · 仪表屏保中"
+                    isCastingNav -> "已连接 · 正在投屏"
+                    else -> "已连接 · 仪表屏保中"
+                }
+                startBreathingLight()
+            }
+            CastingForegroundService.ConnectionState.CONNECTING -> {
+                dotColorRes = R.color.status_amber
+                titleText = vehicleName
+                subtitleText = if (isAutoReconnecting) "正在重新连接" else "正在连接"
+                startBreathingLight()
+            }
             CastingForegroundService.ConnectionState.ERROR -> {
                 when {
                     isBlePreConnecting -> {
                         dotColorRes = R.color.accent_cyan
-                        connLabel = "BLE 预连中"
+                        titleText = vehicleName
+                        subtitleText = "已发现附近车辆"
                         startBreathingLight()
                     }
                     isBleScanning -> {
                         dotColorRes = R.color.accent_cyan
-                        connLabel = "BLE 扫描中"
+                        titleText = vehicleName
+                        subtitleText = "通电靠近后自动连接"
                         startBreathingLight()
                     }
                     else -> {
                         dotColorRes = R.color.brand_red
-                        connLabel = "连接失败"
+                        titleText = vehicleName
+                        subtitleText = "连接失败 · 轻点重试"
                         stopBreathingLight()
                     }
                 }
-            }
-            CastingForegroundService.ConnectionState.CONNECTING -> {
-                dotColorRes = R.color.status_amber
-                connLabel = if (isAutoReconnecting) "正在重连" else "正在连接"
-                startBreathingLight()
-            }
-            CastingForegroundService.ConnectionState.CONNECTED -> {
-                dotColorRes = R.color.status_green
-                connLabel = "车机已连接"
-                startBreathingLight()
             }
             CastingForegroundService.ConnectionState.DISCONNECTED -> {
                 when {
                     !hasAllRequiredPermissions() -> {
                         dotColorRes = R.color.brand_red
-                        connLabel = "待授权"
+                        titleText = "待完成权限授权"
+                        subtitleText = "请先在设置中授予必要权限"
+                        stopBreathingLight()
+                    }
+                    !prefs.hasVehicleConfig -> {
+                        dotColorRes = R.color.status_amber
+                        titleText = "未绑定车机"
+                        subtitleText = "轻点扫码绑定或连接"
                         stopBreathingLight()
                     }
                     isBlePreConnecting -> {
                         dotColorRes = R.color.accent_cyan
-                        connLabel = "BLE 预连中"
+                        titleText = vehicleName
+                        subtitleText = "已发现附近车辆"
                         startBreathingLight()
                     }
                     isBleScanning -> {
                         dotColorRes = R.color.accent_cyan
-                        connLabel = "BLE 扫描中"
+                        titleText = vehicleName
+                        subtitleText = "通电靠近后自动连接"
                         startBreathingLight()
                     }
                     else -> {
                         dotColorRes = R.color.status_amber
-                        connLabel = "车机未连接"
+                        titleText = vehicleName
+                        subtitleText = "未连接 · 轻点连接或扫码"
                         stopBreathingLight()
                     }
                 }
             }
         }
 
-        binding.tvConnectionStatus.text = connLabel
+        binding.tvConnectionStatus.text = titleText
+        binding.tvConnectionSubtitle.text = subtitleText
+
         val dotColor = ContextCompat.getColor(this, dotColorRes)
         binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
         binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(dotColor)
 
-        when (connState) {
-            CastingForegroundService.ConnectionState.DISCONNECTED -> {
-                binding.btnConnectVehicle.visibility = View.VISIBLE
-                binding.btnConnectVehicle.text = "连接"
-                binding.layoutConnectionStatus.setPaddingRelative(
-                    (12 * resources.displayMetrics.density).roundToInt(),
-                    0,
-                    (5 * resources.displayMetrics.density).roundToInt(),
-                    0
-                )
-            }
-            CastingForegroundService.ConnectionState.ERROR -> {
-                binding.btnConnectVehicle.visibility = View.VISIBLE
-                binding.btnConnectVehicle.text = "重连"
-                binding.layoutConnectionStatus.setPaddingRelative(
-                    (12 * resources.displayMetrics.density).roundToInt(),
-                    0,
-                    (5 * resources.displayMetrics.density).roundToInt(),
-                    0
-                )
-            }
-            CastingForegroundService.ConnectionState.CONNECTING,
-            CastingForegroundService.ConnectionState.CONNECTED -> {
-                binding.btnConnectVehicle.visibility = View.GONE
-                binding.layoutConnectionStatus.setPaddingRelative(
-                    (12 * resources.displayMetrics.density).roundToInt(),
-                    0,
-                    (14 * resources.displayMetrics.density).roundToInt(),
-                    0
-                )
-            }
-        }
-
-        val isCastingNav = mirrorMode == CastingForegroundService.MirrorMode.CASTING
         val white = ContextCompat.getColor(this, R.color.white)
         if (isCastingNav) {
             binding.btnToggleCast.text = if (connState == CastingForegroundService.ConnectionState.CONNECTING) {
@@ -679,15 +734,17 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun showScanRequiredDialog() {
-        MaterialAlertDialogBuilder(this)
-            .setTitle("请先扫码绑定车机")
-            .setMessage("当前尚未保存车机 Wi-Fi 信息。\n\n请先打开仪表投屏/连接界面，扫描屏幕上的二维码，扫码后将自动保存并开始投屏。")
-            .setPositiveButton("去扫码连接") { _, _ ->
-                launchWifiQrScanner()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+    private fun resolveLocalVehicleName(): String {
+        if (!prefs.hasVehicleConfig) return "未绑定车机"
+        val ssid = prefs.ssid
+        return when {
+            ssid.contains("NWG150", ignoreCase = true) -> "NWG150"
+            ssid.contains("150LA", ignoreCase = true) -> "NS150LA"
+            ssid.contains("150GX", ignoreCase = true) -> "NS150GX"
+            ssid.contains("LA", ignoreCase = true) -> "NS125LA"
+            ssid.isNotBlank() -> ssid.removePrefix("DIRECT-")
+            else -> "已绑定车机"
+        }
     }
 
     private fun handleScannedWifiAndConnect(raw: String) {

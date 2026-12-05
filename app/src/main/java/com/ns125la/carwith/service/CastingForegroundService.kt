@@ -129,6 +129,9 @@ class CastingForegroundService : Service() {
     val isBlePreConnecting: Boolean
         get() = preConnecting
 
+    val vehicleDisplayName: String
+        get() = resolveVehicleBadgeLabel()
+
     val isStandbyCasting: Boolean
         get() = connectionState == ConnectionState.CONNECTED &&
             isDashboardStreaming &&
@@ -718,6 +721,28 @@ class CastingForegroundService : Service() {
         }
     }
 
+    fun updatePortraitViewportSize(containerW: Int, containerH: Int) {
+        if (containerW <= 0 || containerH <= 0) return
+        val ratio = containerH.toDouble() / containerW.toDouble()
+        val desiredH = ((PORTRAIT_WIDTH * ratio).toInt() and 1.inv()).coerceIn(1280, 2240)
+        if (kotlin.math.abs(desiredH - customPortraitHeight) <= 16) return
+        customPortraitWidth = PORTRAIT_WIDTH
+        customPortraitHeight = desiredH
+        if (isPortraitMode) {
+            currentWidth = customPortraitWidth
+            currentHeight = customPortraitHeight
+            if (displayManager.displayId > 0) {
+                reconfigureEncoderAndDisplay(
+                    currentWidth,
+                    currentHeight,
+                    currentFps,
+                    currentBitRate,
+                    keepDisplay = true
+                )
+            }
+        }
+    }
+
     fun toggleOrientation() {
         setOrientation(!isPortraitMode)
     }
@@ -1027,6 +1052,25 @@ class CastingForegroundService : Service() {
         }
     }
 
+    private fun resolveVehicleBadgeLabel(): String {
+        val raw = (dashboardHuName.ifBlank { appPrefs.ssid }).uppercase()
+        return when {
+            raw.contains("NWG150") -> "NWG150"
+            raw.contains("NS150LA") -> "NS150LA"
+            raw.contains("NS150GX") -> "NS150GX"
+            raw.contains("NS125LA") || raw.contains("-LA-") || raw.contains("LA-") -> "NS125LA"
+            dashboardHuName.isNotBlank() -> dashboardHuName.take(12)
+            else -> "MOTO HI"
+        }
+    }
+
+    private fun readPhoneBatteryPercent(): Int {
+        return runCatching {
+            val bm = getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+            bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        }.getOrDefault(-1)
+    }
+
     private fun startStandbyAnimation(
         encW: Int,
         encH: Int,
@@ -1035,16 +1079,12 @@ class CastingForegroundService : Service() {
     ) {
         standbyAnimJob?.cancel()
         val statusText = when {
-            isPortraitOp -> "投屏已暂停 · 手机端操作中"
-            pausedByUser -> "投屏已暂停 · 待机屏保"
-            else -> "车机已连接 · 待机屏保"
+            isPortraitOp -> "手机选点中"
+            pausedByUser -> "投屏已暂停"
+            else -> "待机 · 可开始投屏"
         }
-        val subtitle = when {
-            isPortraitOp -> "正在手机竖屏选点，返回主页自动恢复导航"
-            pausedByUser -> "在手机点击「开始投屏」即可恢复高德导航"
-            else -> "在手机点击「开始投屏」即可切换高德导航"
-        }
-        val footer = "${getString(R.string.app_name)} · 链路实时保活中"
+        val linkText = "BLE 已就绪 · Wi-Fi 已连接"
+        val vehicleLabel = resolveVehicleBadgeLabel()
         val scaler = surfaceScaler ?: return
 
         // Push the first frame synchronously so the encoder immediately has a texture
@@ -1053,8 +1093,9 @@ class CastingForegroundService : Service() {
                 width = encW,
                 height = encH,
                 statusText = statusText,
-                subtitle = subtitle,
-                footer = footer,
+                linkText = linkText,
+                vehicleLabel = vehicleLabel,
+                phoneBatteryPct = readPhoneBatteryPercent(),
                 isPausedMode = pausedByUser || isPortraitOp
             )
         )
@@ -1067,8 +1108,9 @@ class CastingForegroundService : Service() {
                     width = encW,
                     height = encH,
                     statusText = statusText,
-                    subtitle = subtitle,
-                    footer = footer,
+                    linkText = linkText,
+                    vehicleLabel = vehicleLabel,
+                    phoneBatteryPct = readPhoneBatteryPercent(),
                     isPausedMode = pausedByUser || isPortraitOp
                 )
                 activeScaler.setEncoderStandbyBitmap(bmp)
@@ -1455,7 +1497,7 @@ class CastingForegroundService : Service() {
         private const val NWG150_BOTTOM_INSET_RATIO = 0.16f
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
         private const val VIRTUAL_DISPLAY_KEEPALIVE_MS = 15_000L
-        private const val STANDBY_ANIM_INTERVAL_MS = 200L
+        private const val STANDBY_ANIM_INTERVAL_MS = 500L
 
         private const val PORTRAIT_WIDTH = 960
         private const val PORTRAIT_HEIGHT = 1840

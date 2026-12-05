@@ -29,13 +29,12 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_PUSH_CALL, true)
         set(value) = prefs.edit().putBoolean(KEY_PUSH_CALL, value).apply()
 
-    var autoPreConnect: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_PRE_CONNECT, true)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_PRE_CONNECT, value).apply()
+    // BLE auto-preconnect and native Wi-Fi Direct P2P are always enabled by default
+    val autoPreConnect: Boolean
+        get() = true
 
-    var preferWifiP2p: Boolean
-        get() = prefs.getBoolean(KEY_PREFER_WIFI_P2P, true)
-        set(value) = prefs.edit().putBoolean(KEY_PREFER_WIFI_P2P, value).apply()
+    val preferWifiP2p: Boolean
+        get() = true
 
     var hasSeenGuide: Boolean
         get() = prefs.getBoolean(KEY_HAS_SEEN_GUIDE, false)

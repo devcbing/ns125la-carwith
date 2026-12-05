@@ -142,11 +142,20 @@ class VirtualDisplayManager(private val context: Context) {
             // from pushing the virtual display into DOZE/OFF when the phone screen turns off.
             val basePrivateFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL
+                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD
             // TRUSTED / OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED need privileged permissions.
             // HarmonyOS shell often lacks ADD_TRUSTED_DISPLAY, so those attempts are retried
             // without them. Omitting PUBLIC still lets the system mark the display private
             // and attach FLAG_NEVER_BLANK.
+            // DEVICE_DISPLAY_GROUP satisfies AOSP's requirement for ALWAYS_UNLOCKED without
+            // setting OWN_DISPLAY_GROUP. OnePlus ColorOS drops NEVER_BLANK whenever
+            // OWN_DISPLAY_GROUP is set, then still forces the display into Group 0, so the
+            // old pair can never be both "stay powered" and "ignore keyguard".
+            val deviceGroupFlags = basePrivateFlags or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED or
+                VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP or
+                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
             val trustedPrivateFlags = basePrivateFlags or
                 VIRTUAL_DISPLAY_FLAG_TRUSTED or
                 VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP or
@@ -233,6 +242,7 @@ class VirtualDisplayManager(private val context: Context) {
             data class DisplayAttempt(val flags: Int, val useGroupName: Boolean, val tag: String)
 
             val attempts = listOf(
+                DisplayAttempt(deviceGroupFlags, false, "NEVER_BLANK+DEVICE_GROUP"),
                 DisplayAttempt(trustedPrivateFlags, true, "NEVER_BLANK+ALWAYS_UNLOCKED"),
                 DisplayAttempt(trustedNoGroupFlags, false, "NEVER_BLANK+TRUSTED_NO_GROUP"),
                 DisplayAttempt(basePrivateFlags, false, "NEVER_BLANK+PRIVATE"),
@@ -263,7 +273,24 @@ class VirtualDisplayManager(private val context: Context) {
                 }
 
                 val inspected = inspectDisplayFlags(createdId, attempt.tag)
+                if (attempt.tag == "NEVER_BLANK+DEVICE_GROUP" &&
+                    inspected?.keepsPictureWhilePhoneSleeps() != true
+                ) {
+                    onLog?.invoke(
+                        "虚拟屏 (${attempt.tag}, id=$createdId) 未能同时保持亮屏与忽略锁屏，释放并尝试下一方案"
+                    )
+                    releaseQuietly(createdCb)
+                    if (index < attempts.lastIndex) {
+                        onLog?.invoke("改为尝试 ${attempts[index + 1].tag}")
+                    }
+                    continue
+                }
                 if (inspected == null || inspected.isScreenOffSafe) {
+                    if (inspected != null && inspected.blanksWhenPhoneSleeps()) {
+                        onLog?.invoke(
+                            "虚拟屏落在主屏组且无 ALWAYS_UNLOCKED，息屏后锁屏会清掉图层，车机可能黑屏"
+                        )
+                    }
                     chosenId = createdId
                     chosenCallback = createdCb
                     modeTag = attempt.tag
@@ -635,6 +662,10 @@ class VirtualDisplayManager(private val context: Context) {
             dumpsys SurfaceFlinger | grep -iE -A 4 'NS125LA-CastDisplay|LayerStack=$targetId$' | head -n 30
             echo "=== 4. WINDOWS ==="
             dumpsys window windows | grep -iE -B 1 -A 2 'mDisplayId=$targetId |displayId=$targetId,' | head -n 30
+            echo "=== 5. ACTIVITY ==="
+            dumpsys activity activities | awk 'index(\$0, "Display #$targetId"){p=1} index(\$0, "Display #") && index(\$0, "Display #$targetId")==0{p=0} p' | head -n 40
+            echo "=== 6. WIN DETAIL ==="
+            dumpsys window windows | grep -A 24 'mDisplayId=$targetId ' | head -n 80
             input keyevent 224
         """.trimIndent()
 
@@ -647,6 +678,10 @@ class VirtualDisplayManager(private val context: Context) {
         val sfSection = rawOutput.substringAfter("=== 3. SF ===", "")
             .substringBefore("=== 4. WINDOWS ===")
         val winSection = rawOutput.substringAfter("=== 4. WINDOWS ===", "")
+            .substringBefore("=== 5. ACTIVITY ===")
+        val actSection = rawOutput.substringAfter("=== 5. ACTIVITY ===", "")
+            .substringBefore("=== 6. WIN DETAIL ===")
+        val winDetail = rawOutput.substringAfter("=== 6. WIN DETAIL ===", "")
 
         val brightVdLine = brightSection.lines().firstOrNull { it.contains("DisplayDeviceInfo") && it.contains("NS125LA-CastDisplay") }.orEmpty()
         val dimVdLine = dimSection.lines().firstOrNull { it.contains("DisplayDeviceInfo") && it.contains("NS125LA-CastDisplay") }.orEmpty()
@@ -667,14 +702,19 @@ class VirtualDisplayManager(private val context: Context) {
         val hasAmapWin = winSection.contains("com.autonavi.minimap")
         val amapZeroAlpha = winSection.contains("alpha=0.0") && !winSection.contains("NewMapActivity")
 
-        val passed = dimVdState == "ON" && !sfPowerMode.equals("Doze", ignoreCase = true) &&
+        val displaySleeping = actSection.contains("mSleeping=true")
+        val hasSurface = winDetail.contains("mHasSurface=true")
+        val surfaceDestroyed = winDetail.contains("mHasSurface=false") && !hasSurface
+        val contentGone = displaySleeping || surfaceDestroyed
+        val powerHeld = dimVdState == "ON" && !sfPowerMode.equals("Doze", ignoreCase = true) &&
             !sfPowerMode.equals("Off", ignoreCase = true)
+        val passed = powerHeld && !contentGone
 
         val deviceInfo = describeDevice()
-        val verdict = if (passed) {
-            "✅ 通过：息屏 4 秒后虚拟屏保持 ON（未进入 DOZE）"
-        } else {
-            "❌ 异常：息屏后虚拟屏状态=$dimVdState, SF powerMode=$sfPowerMode"
+        val verdict = when {
+            passed -> "✅ 通过：息屏 4 秒后虚拟屏保持 ON（未进入 DOZE）"
+            contentGone -> "❌ 异常：息屏后虚拟屏电源仍为 $dimVdState，但高德图层已停止（sleeping=$displaySleeping, surface=${if (surfaceDestroyed) "已销毁" else "仍在"}）"
+            else -> "❌ 异常：息屏后虚拟屏状态=$dimVdState, SF powerMode=$sfPowerMode"
         }
 
         val summary = buildString {
@@ -684,6 +724,13 @@ class VirtualDisplayManager(private val context: Context) {
             appendLine("关键标志：NEVER_BLANK=${if (hasNeverBlank) "有" else "无"} / PRIVATE=${if (hasPrivate) "有" else "无"} / OWN_GROUP=${if (hasOwnGroupFlag) "有" else "无"} / ALWAYS_UNLOCKED=${if (hasAlwaysUnlocked) "有" else "无"}")
             appendLine("息屏后虚拟屏 state：$dimVdState  |  SF powerMode：$sfPowerMode")
             append("息屏后高德窗口：${if (hasAmapWin) (if (amapZeroAlpha) "仅见隐藏窗口(alpha=0)" else "存活") else "未检测到"}")
+            if (contentGone) {
+                appendLine()
+                append("息屏后活动栈：${if (displaySleeping) "已休眠" else "未标休眠"}，窗口表面：${if (surfaceDestroyed) "已销毁" else if (hasSurface) "仍在" else "未知"}")
+            } else if (!hasAlwaysUnlocked && brightGroupId == "0" && hasNeverBlank) {
+                appendLine()
+                append("风险：主屏组且无 ALWAYS_UNLOCKED，息屏后图层可能被清成黑屏")
+            }
         }
 
         val fullReport = buildString {
@@ -882,6 +929,24 @@ class VirtualDisplayManager(private val context: Context) {
              */
             val isScreenOffSafe: Boolean
                 get() = hasNeverBlank || groupId != 0
+
+            /**
+             * True when phone sleep would blank the cast: the virtual display stays in the
+             * default group, keeps power via NEVER_BLANK, but keyguard still applies because
+             * ALWAYS_UNLOCKED was stripped. Display.state stays ON while the layers are cleared.
+             */
+            fun blanksWhenPhoneSleeps(): Boolean {
+                return groupId == 0 && hasNeverBlank && !hasAlwaysUnlocked
+            }
+
+            /**
+             * Phone sleep keeps updating the cast only when this display is outside the default
+             * group, or it both stays powered and ignores the keyguard.
+             */
+            fun keepsPictureWhilePhoneSleeps(): Boolean {
+                val separateGroup = groupId != null && groupId != 0
+                return separateGroup || (hasNeverBlank && hasAlwaysUnlocked)
+            }
         }
 
         internal fun parseActualDisplayFlags(id: Int, raw: String): ActualDisplayFlags? {
@@ -933,9 +998,11 @@ class VirtualDisplayManager(private val context: Context) {
         }
 
         // Hidden DisplayManager flags
+        private const val VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD = 1 shl 5
         private const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         private const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10
         private const val VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP = 1 shl 11
         private const val VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 shl 12
+        private const val VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP = 1 shl 15
     }
 }

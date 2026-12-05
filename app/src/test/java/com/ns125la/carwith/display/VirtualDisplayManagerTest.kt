@@ -75,5 +75,38 @@ class VirtualDisplayManagerTest {
         assertNull(flags.groupId)
         assertTrue(flags.hasNeverBlank)
         assertTrue(flags.isScreenOffSafe)
+        assertFalse(flags.keepsPictureWhilePhoneSleeps())
+    }
+
+    @Test
+    fun keepsPictureWhilePhoneSleeps_requiresAlwaysUnlockedWhenStuckInGroup0() {
+        val onePlusDump = """
+              DisplayDeviceInfo{"NS125LA-CastDisplay": uniqueId="virtual:com.android.shell,2000,NS125LA-CastDisplay,11", 1696 x 1072, state ON, FLAG_PRIVATE, FLAG_NEVER_BLANK, FLAG_PRESENTATION, FLAG_TRUSTED}
+                mDisplayId=14
+                mBaseDisplayInfo=DisplayInfo{"NS125LA-CastDisplay", displayId 14, displayGroupId 0, FLAG_PRIVATE, FLAG_NEVER_BLANK, state ON}
+                mDisplayGroupId=0
+        """.trimIndent()
+
+        val flags = VirtualDisplayManager.parseActualDisplayFlags(14, onePlusDump)!!
+        assertEquals(0, flags.groupId)
+        assertTrue(flags.hasNeverBlank)
+        assertFalse(flags.hasAlwaysUnlocked)
+        assertTrue(flags.isScreenOffSafe)
+        assertTrue(flags.blanksWhenPhoneSleeps())
+        assertFalse(flags.keepsPictureWhilePhoneSleeps())
+    }
+
+    @Test
+    fun keepsPictureWhilePhoneSleeps_acceptsNeverBlankPlusAlwaysUnlockedInGroup0() {
+        val fixedDump = """
+              DisplayDeviceInfo{"NS125LA-CastDisplay": uniqueId="virtual:com.android.shell,2000,NS125LA-CastDisplay,11", 1696 x 1072, state ON, FLAG_PRIVATE, FLAG_NEVER_BLANK, FLAG_ALWAYS_UNLOCKED, FLAG_TRUSTED}
+                mDisplayId=14
+                mBaseDisplayInfo=DisplayInfo{"NS125LA-CastDisplay", displayId 14, displayGroupId 0, FLAG_PRIVATE, FLAG_NEVER_BLANK, FLAG_ALWAYS_UNLOCKED, state ON}
+                mDisplayGroupId=0
+        """.trimIndent()
+
+        val flags = VirtualDisplayManager.parseActualDisplayFlags(14, fixedDump)!!
+        assertTrue(flags.keepsPictureWhilePhoneSleeps())
+        assertFalse(flags.blanksWhenPhoneSleeps())
     }
 }

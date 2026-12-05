@@ -546,24 +546,77 @@ class VirtualDisplayManager(private val context: Context) {
     private fun ensureShellCdmAssociationId(): Int? {
         val pkg = "com.android.shell"
         val mac = SHELL_CDM_MAC_ADDRESS
+        queryShellCdmAssociationIdViaBinder(pkg)?.let { return it }
         val existingList = runShizukuCmdWithOutput(arrayOf("cmd", "companiondevice", "list", "0"))
         parseCdmAssociationId(existingList, pkg, mac)?.let { return it }
 
         val associateCmds = listOf(
             arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_APP_STREAMING", "true"),
+            arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_APP_STREAMING", "false"),
             arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_APP_STREAMING"),
-            arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_NEARBY_DEVICE_STREAMING")
+            arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_NEARBY_DEVICE_STREAMING"),
+            arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_AUTOMOTIVE_PROJECTION")
         )
+        var lastAssocOut = ""
+        var lastListOut = existingList
         for (cmd in associateCmds) {
-            val out = runShizukuCmdWithOutput(cmd)
-            val refreshed = runShizukuCmdWithOutput(arrayOf("cmd", "companiondevice", "list", "0"))
-            parseCdmAssociationId(refreshed, pkg, mac)?.let { id ->
+            lastAssocOut = runShizukuCmdWithOutput(cmd)
+            queryShellCdmAssociationIdViaBinder(pkg)?.let { id ->
                 onLog?.invoke("已创建 shell CDM 关联 (associationId=$id)")
                 return id
             }
-            Log.w("VirtualDisplay", "CDM associate attempt failed: ${out.trim()}")
+            lastListOut = runShizukuCmdWithOutput(arrayOf("cmd", "companiondevice", "list", "0"))
+            parseCdmAssociationId(lastListOut, pkg, mac)?.let { id ->
+                onLog?.invoke("已创建 shell CDM 关联 (associationId=$id)")
+                return id
+            }
+            Log.w("VirtualDisplay", "CDM associate attempt failed: ${lastAssocOut.trim()}")
         }
+        val assocSummary = lastAssocOut.replace('\n', ' ').trim().take(180)
+        val listSummary = lastListOut.replace('\n', ' ').trim().take(180)
+        onLog?.invoke("CDM 关联详情: assoc=[$assocSummary] list=[$listSummary]")
         return null
+    }
+
+    private fun queryShellCdmAssociationIdViaBinder(pkg: String): Int? {
+        return runCatching {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val rawBinder = smClass.getMethod("getService", String::class.java)
+                .invoke(null, "companiondevice") as? IBinder ?: return null
+            val stubClass = Class.forName("android.companion.ICompanionDeviceManager\$Stub")
+            val icdm = stubClass.getMethod("asInterface", IBinder::class.java)
+                .invoke(null, ShizukuBinderWrapper(rawBinder)) ?: return null
+            val getAssocMethod = icdm.javaClass.methods.firstOrNull { m ->
+                m.name == "getAssociations" &&
+                    m.parameterTypes.size == 2 &&
+                    m.parameterTypes[0] == String::class.java &&
+                    m.parameterTypes[1] == Int::class.javaPrimitiveType
+            } ?: return null
+            val list = getAssocMethod.invoke(icdm, pkg, 0) as? List<*> ?: return null
+            val validProfiles = setOf(
+                "android.app.role.COMPANION_DEVICE_APP_STREAMING",
+                "android.app.role.COMPANION_DEVICE_NEARBY_DEVICE_STREAMING",
+                "android.app.role.COMPANION_DEVICE_AUTOMOTIVE_PROJECTION"
+            )
+            var fallbackId: Int? = null
+            for (item in list) {
+                if (item == null) continue
+                val revoked = runCatching {
+                    item.javaClass.getMethod("isRevoked").invoke(item) as? Boolean
+                }.getOrNull() ?: false
+                if (revoked) continue
+                val id = runCatching {
+                    item.javaClass.getMethod("getId").invoke(item) as? Int
+                }.getOrNull() ?: continue
+                if (id <= 0) continue
+                val profile = runCatching {
+                    item.javaClass.getMethod("getDeviceProfile").invoke(item) as? String
+                }.getOrNull()
+                if (profile in validProfiles) return id
+                if (fallbackId == null) fallbackId = id
+            }
+            fallbackId
+        }.getOrNull()
     }
 
     private fun createNoOpBinderProxy(interfaceClass: Class<*>): Any {
@@ -975,7 +1028,7 @@ class VirtualDisplayManager(private val context: Context) {
         val hasAmapWin = winSection.contains("com.autonavi.minimap")
         val amapZeroAlpha = winSection.contains("alpha=0.0") && !winSection.contains("NewMapActivity")
 
-        val displaySleeping = actSection.contains("mSleeping=true")
+        val displaySleeping = actSection.contains("mSleeping=true") || actSection.contains("isSleeping=true")
         val hasSurface = winDetail.contains("mHasSurface=true")
         val surfaceDestroyed = winDetail.contains("mHasSurface=false") && !hasSurface
         val contentGone = displaySleeping || surfaceDestroyed
@@ -1279,15 +1332,22 @@ class VirtualDisplayManager(private val context: Context) {
             packageName: String,
             macAddress: String
         ): Int? {
+            var fallbackId: Int? = null
             for (line in listOutput.lineSequence()) {
                 val trimmed = line.trim()
                 if (trimmed.isEmpty()) continue
                 if (!trimmed.contains(packageName, ignoreCase = false)) continue
-                if (!trimmed.contains(macAddress, ignoreCase = true)) continue
-                Regex("^(\\d+)\\b").find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
-                Regex("\\bid=(\\d+)\\b").find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+                val parsedId = Regex("^(\\d+)\\b").find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: Regex("\\bid=(\\d+)\\b").find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: continue
+                if (trimmed.contains(macAddress, ignoreCase = true)) {
+                    return parsedId
+                }
+                if (fallbackId == null) {
+                    fallbackId = parsedId
+                }
             }
-            return null
+            return fallbackId
         }
 
         // Hidden DisplayManager flags

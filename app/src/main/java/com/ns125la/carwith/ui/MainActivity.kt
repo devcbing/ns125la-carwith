@@ -58,7 +58,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         castService?.appendExternalLog("权限结果: $results")
-        renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
+        renderServiceState(castService)
         castService?.startBleAutoPreConnect()
     }
 
@@ -89,7 +89,7 @@ class MainActivity : AppCompatActivity() {
                 "Shizuku 授权被拒绝"
             }
             castService?.appendExternalLog(msg)
-            renderCastState(castService?.castState ?: CastingForegroundService.CastState.IDLE)
+            renderServiceState(castService)
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
     }
@@ -97,42 +97,18 @@ class MainActivity : AppCompatActivity() {
     private val serviceConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as CastingForegroundService.LocalBinder
-            castService = binder.getService().apply {
-                stateListener = { state ->
-                    runOnUiThread { renderCastState(state) }
-                }
-                errorListener = { msg ->
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                    }
-                }
-                bindConflictListener = { port, msg ->
-                    runOnUiThread {
-                        showPortConflictDialog(port, msg)
-                    }
-                }
-                displaySizeListener = { w, h, portrait ->
-                    runOnUiThread {
-                        renderOrientation(portrait)
-                        updatePreviewAspectRatio(w, h)
-                        updatePlaceholderVisibility()
-                    }
-                }
-            }
-            val svc = castService ?: return
+            val svc = binder.getService()
+            castService = svc
+            attachServiceListeners(svc)
             svc.setPreviewSurface(previewSurface)
-            renderCastState(svc.castState)
-            renderOrientation(svc.isPortraitMode)
+            renderServiceState(svc)
             updatePreviewAspectRatio(svc.currentWidth, svc.currentHeight, animate = false)
             updatePlaceholderVisibility()
             svc.appendExternalLog("主界面已连接前台投屏服务")
 
-            // Auto-launch Amap in portrait mode on cold entry when idle and Shizuku is ready
-            if (svc.castState == CastingForegroundService.CastState.IDLE &&
-                !svc.isVirtualDisplayActive &&
-                svc.isShizukuReady()
-            ) {
-                svc.setOrientation(true)
+            // Auto-launch Amap in landscape mode on cold entry when Shizuku is ready
+            if (!svc.isVirtualDisplayActive && svc.isShizukuReady()) {
+                svc.setOrientation(false)
                 svc.launchAmapOnVirtualDisplay()
                 updatePlaceholderVisibility()
             }
@@ -141,6 +117,28 @@ class MainActivity : AppCompatActivity() {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             castService = null
+        }
+    }
+
+    private fun attachServiceListeners(svc: CastingForegroundService) {
+        svc.stateListener = { _, _ ->
+            runOnUiThread { renderServiceState(castService) }
+        }
+        svc.errorListener = { msg ->
+            runOnUiThread {
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+        svc.bindConflictListener = { port, msg ->
+            runOnUiThread {
+                showPortConflictDialog(port, msg)
+            }
+        }
+        svc.displaySizeListener = { w, h, _ ->
+            runOnUiThread {
+                updatePreviewAspectRatio(w, h)
+                updatePlaceholderVisibility()
+            }
         }
     }
 
@@ -167,7 +165,7 @@ class MainActivity : AppCompatActivity() {
         setupClicks()
         setupFloatingShadow()
         setupPreviewAndTouch()
-        renderCastState(CastingForegroundService.CastState.IDLE)
+        renderServiceState(null)
 
         checkInitialShizukuAuthorization()
     }
@@ -190,18 +188,26 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         val svc = castService
-        renderCastState(svc?.castState ?: CastingForegroundService.CastState.IDLE)
+        if (svc != null) {
+            attachServiceListeners(svc)
+            svc.setPreviewSurface(previewSurface)
+            if (svc.inPortraitSubPage) {
+                svc.exitPortraitControl()
+            }
+            updatePreviewAspectRatio(svc.currentWidth, svc.currentHeight, animate = false)
+            updatePlaceholderVisibility()
+        }
+        renderServiceState(svc)
         if (prefs.hasSeenGuide && !hasCheckedInitialShizuku) {
             checkInitialShizukuAuthorization()
             return
         }
-        // If user just returned from Settings after granting Shizuku, auto-launch Amap seamlessly
+        // If user just returned from Settings after granting Shizuku, auto-launch Amap in landscape
         if (svc != null &&
-            svc.castState == CastingForegroundService.CastState.IDLE &&
             !svc.isVirtualDisplayActive &&
             svc.isShizukuReady()
         ) {
-            svc.setOrientation(true)
+            svc.setOrientation(false)
             svc.launchAmapOnVirtualDisplay()
         }
         svc?.startBleAutoPreConnect()
@@ -218,6 +224,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClicks() {
+        binding.layoutConnectionStatus.setOnClickListener {
+            handleConnectionStatusClick()
+        }
+
         binding.btnScanConnect.setOnClickListener {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
@@ -234,15 +244,9 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnToggleCast.setOnClickListener {
             val svc = castService ?: return@setOnClickListener
-            val isPreConnectedPortrait =
-                (svc.castState == CastingForegroundService.CastState.READY && svc.isPortraitMode) ||
-                    (svc.castState == CastingForegroundService.CastState.STREAMING && svc.isStandbyCasting)
-            val isWorking = !isPreConnectedPortrait && (
-                svc.castState == CastingForegroundService.CastState.CONNECTING ||
-                    svc.castState == CastingForegroundService.CastState.READY ||
-                    svc.castState == CastingForegroundService.CastState.STREAMING
-                )
-            if (!isWorking) {
+            if (svc.mirrorMode == CastingForegroundService.MirrorMode.CASTING) {
+                svc.pauseCasting()
+            } else {
                 if (!prefs.hasVehicleConfig) {
                     showScanRequiredDialog()
                     return@setOnClickListener
@@ -251,20 +255,69 @@ class MainActivity : AppCompatActivity() {
                 if (!svc.isVirtualDisplayActive && svc.isShizukuReady()) {
                     svc.launchAmapOnVirtualDisplay()
                 }
-            } else {
-                svc.stopCasting()
             }
         }
 
         binding.btnToggleOrientation.setOnClickListener {
-            val svc = castService ?: return@setOnClickListener
-            val isPortrait = svc.toggleOrientation()
-            val tip = if (isPortrait) {
-                "已切竖屏操作（仪表暂停更新防花屏）"
-            } else {
-                "已切回横屏并恢复仪表投屏"
+            val svc = castService
+            if (svc != null && !svc.isVirtualDisplayActive && svc.isShizukuReady()) {
+                svc.launchAmapOnVirtualDisplay()
             }
-            Toast.makeText(this, tip, Toast.LENGTH_SHORT).show()
+            startActivity(Intent(this, AmapControlActivity::class.java))
+        }
+    }
+
+    private fun handleConnectionStatusClick() {
+        val svc = castService ?: return
+        when (svc.connectionState) {
+            CastingForegroundService.ConnectionState.DISCONNECTED,
+            CastingForegroundService.ConnectionState.ERROR -> {
+                if (!prefs.hasVehicleConfig) {
+                    showScanRequiredDialog()
+                } else {
+                    svc.connectDashboard(
+                        dashboardIp = prefs.dashboardIp,
+                        ssid = prefs.ssid,
+                        passphrase = prefs.passphrase,
+                        autoStartCast = false
+                    )
+                    Toast.makeText(this, "正在连接车机（连上后默认显示屏保）", Toast.LENGTH_SHORT).show()
+                }
+            }
+            CastingForegroundService.ConnectionState.CONNECTING -> {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle(if (svc.isAutoReconnecting) "正在自动重连车机" else "正在连接车机")
+                    .setMessage("是否取消当前连接？")
+                    .setPositiveButton("取消连接") { _, _ ->
+                        svc.disconnectDashboard()
+                    }
+                    .setNegativeButton("继续等待", null)
+                    .show()
+            }
+            CastingForegroundService.ConnectionState.CONNECTED -> {
+                val modeDesc = if (svc.mirrorMode == CastingForegroundService.MirrorMode.CASTING) {
+                    "当前正在投屏高德导航"
+                } else {
+                    "当前车机处于动态屏保待机"
+                }
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("车机已连接")
+                    .setMessage("$modeDesc。\n断开后车机将结束本次投屏会话，本地高德预览仍会保留。")
+                    .setPositiveButton("断开连接") { _, _ ->
+                        svc.disconnectDashboard()
+                    }
+                    .setNeutralButton("重新连接") { _, _ ->
+                        svc.disconnectDashboard()
+                        svc.connectDashboard(
+                            dashboardIp = prefs.dashboardIp,
+                            ssid = prefs.ssid,
+                            passphrase = prefs.passphrase,
+                            autoStartCast = false
+                        )
+                    }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            }
         }
     }
 
@@ -438,72 +491,72 @@ class MainActivity : AppCompatActivity() {
         binding.viewStatusHalo.alpha = 0.24f
     }
 
-    private fun renderCastState(state: CastingForegroundService.CastState) {
-        val isWorking = state == CastingForegroundService.CastState.CONNECTING ||
-            state == CastingForegroundService.CastState.READY ||
-            state == CastingForegroundService.CastState.STREAMING
+    private fun renderServiceState(svc: CastingForegroundService?) {
+        val connState = svc?.connectionState ?: CastingForegroundService.ConnectionState.DISCONNECTED
+        val mirrorMode = svc?.mirrorMode ?: CastingForegroundService.MirrorMode.STANDBY
+        val isAutoReconnecting = svc?.isAutoReconnecting == true
 
         val dotColorRes: Int
-        when (state) {
-            CastingForegroundService.CastState.ERROR -> {
+        val connLabel: String
+        when (connState) {
+            CastingForegroundService.ConnectionState.ERROR -> {
                 dotColorRes = R.color.brand_red
+                connLabel = "连接失败"
                 stopBreathingLight()
             }
-            CastingForegroundService.CastState.CONNECTING,
-            CastingForegroundService.CastState.READY,
-            CastingForegroundService.CastState.STREAMING -> {
-                dotColorRes = R.color.status_green
+            CastingForegroundService.ConnectionState.CONNECTING -> {
+                dotColorRes = R.color.status_amber
+                connLabel = if (isAutoReconnecting) "正在重连…" else "正在连接…"
                 startBreathingLight()
             }
-            CastingForegroundService.CastState.IDLE -> {
+            CastingForegroundService.ConnectionState.CONNECTED -> {
+                dotColorRes = R.color.status_green
+                connLabel = "车机已连接"
+                startBreathingLight()
+            }
+            CastingForegroundService.ConnectionState.DISCONNECTED -> {
                 dotColorRes = if (hasAllRequiredPermissions()) {
-                    R.color.status_green
-                } else {
                     R.color.status_amber
+                } else {
+                    R.color.brand_red
                 }
+                connLabel = if (hasAllRequiredPermissions()) "车机未连接" else "待授权"
                 stopBreathingLight()
             }
         }
 
+        binding.tvConnectionStatus.text = connLabel
         val dotColor = ContextCompat.getColor(this, dotColorRes)
         binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
         binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(dotColor)
 
-        val isPreConnectedPortrait =
-            (state == CastingForegroundService.CastState.READY && castService?.isPortraitMode == true) ||
-                (state == CastingForegroundService.CastState.STREAMING && castService?.isStandbyCasting == true)
-        if (isWorking && !isPreConnectedPortrait) {
-            if (state == CastingForegroundService.CastState.STREAMING) {
-                binding.btnToggleCast.setText(R.string.action_stop_cast)
-            } else if (castService?.isAutoReconnecting == true) {
-                binding.btnToggleCast.text = "取消自动重连"
+        val isCastingNav = mirrorMode == CastingForegroundService.MirrorMode.CASTING
+        val white = ContextCompat.getColor(this, R.color.white)
+        if (isCastingNav) {
+            binding.btnToggleCast.text = if (connState == CastingForegroundService.ConnectionState.CONNECTING) {
+                "连接并投屏中…"
             } else {
-                binding.btnToggleCast.text = "停止连接"
+                "暂停投屏"
             }
             binding.btnToggleCast.setIconResource(R.drawable.ic_cast_stop)
             binding.btnToggleCast.backgroundTintList = ColorStateList.valueOf(
                 ContextCompat.getColor(this, R.color.brand_red)
             )
-            binding.btnToggleCast.setTextColor(ContextCompat.getColor(this, R.color.white))
-            binding.btnToggleCast.iconTint = ColorStateList.valueOf(
-                ContextCompat.getColor(this, R.color.white)
-            )
+            binding.btnToggleCast.setTextColor(white)
+            binding.btnToggleCast.iconTint = ColorStateList.valueOf(white)
         } else {
-            if (isPreConnectedPortrait) {
-                binding.btnToggleCast.text = "立即投屏（已预连）"
-            } else {
-                binding.btnToggleCast.setText(R.string.action_start_cast)
-            }
+            binding.btnToggleCast.setText(R.string.action_start_cast)
             binding.btnToggleCast.setIconResource(R.drawable.ic_cast_play)
             binding.btnToggleCast.backgroundTintList = ColorStateList.valueOf(
                 ContextCompat.getColor(this, R.color.accent_cyan)
             )
-            val white = ContextCompat.getColor(this, R.color.white)
             binding.btnToggleCast.setTextColor(white)
             binding.btnToggleCast.iconTint = ColorStateList.valueOf(white)
         }
 
-        binding.ridingSceneBg.setRidingActive(isWorking)
+        binding.ridingSceneBg.setRidingActive(
+            connState == CastingForegroundService.ConnectionState.CONNECTED && isCastingNav
+        )
         updatePlaceholderVisibility()
     }
 
@@ -535,10 +588,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         builder.show()
-    }
-
-    private fun renderOrientation(isPortrait: Boolean) {
-        binding.btnToggleOrientation.text = if (isPortrait) "横屏" else "竖屏"
     }
 
     private fun updatePlaceholderVisibility() {
@@ -604,13 +653,12 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "已保存并连接：${prefs.ssid}", Toast.LENGTH_LONG).show()
 
         if (svc != null) {
-            if (svc.castState == CastingForegroundService.CastState.CONNECTING ||
-                svc.castState == CastingForegroundService.CastState.READY ||
-                svc.castState == CastingForegroundService.CastState.STREAMING
+            if (svc.connectionState == CastingForegroundService.ConnectionState.CONNECTING ||
+                svc.connectionState == CastingForegroundService.ConnectionState.CONNECTED
             ) {
-                svc.stopCasting()
+                svc.disconnectDashboard()
             }
-            svc.startCasting(prefs.dashboardIp, prefs.ssid, prefs.passphrase)
+            svc.connectDashboard(prefs.dashboardIp, prefs.ssid, prefs.passphrase, autoStartCast = false)
             if (!svc.isVirtualDisplayActive && svc.isShizukuReady()) {
                 svc.launchAmapOnVirtualDisplay()
             }
@@ -638,8 +686,8 @@ class MainActivity : AppCompatActivity() {
         val svc = castService
         val shouldStopIdleService = isFinishing && (
             svc == null ||
-                svc.castState == CastingForegroundService.CastState.IDLE ||
-                svc.castState == CastingForegroundService.CastState.ERROR
+                svc.connectionState == CastingForegroundService.ConnectionState.DISCONNECTED ||
+                svc.connectionState == CastingForegroundService.ConnectionState.ERROR
             )
         svc?.apply {
             setPreviewSurface(null)

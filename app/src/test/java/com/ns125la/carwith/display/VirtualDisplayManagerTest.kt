@@ -131,6 +131,16 @@ class VirtualDisplayManagerTest {
             VirtualDisplayManager.parseCdmAssociationId(spaceOutput, "com.android.shell", "02:00:4e:53:12:5a")
         )
 
+        val selfManagedOutput = """
+            Max ID: 5
+            Association ID | Package Name | Mac Address
+            5 | com.android.shell | null
+        """.trimIndent()
+        assertEquals(
+            5,
+            VirtualDisplayManager.parseCdmAssociationId(selfManagedOutput, "com.android.shell", "02:00:4e:53:12:5a")
+        )
+
         val emptyOutput = """
             Max ID: 0
             Association ID | Package Name | Mac Address

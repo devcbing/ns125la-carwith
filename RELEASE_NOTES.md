@@ -1,15 +1,20 @@
-## Moto Hi v0.3.13
+## Moto Hi v0.3.14
 
 面向 **新大洲本田 / 五羊本田 TFT 彩屏仪表车型** 的轻量级 Android 无线投屏工具（已实车验证 **2025 款 NS125LA / 五羊本田 NWG150**，兼容 **NS150LA / NS150GX** 等同系采用亿连 CarbitLink 协议的车型）。
 
-### 本次版本更新亮点（v0.3.13）
+### 本次版本更新亮点（v0.3.14）
 
-- **Android 17 虚拟屏息屏黑屏修复（VirtualDevice 独立显示组）**：
+- **Android 17 `VIRTUAL_DEVICE` CDM 关联修复与诊断完善**：
+  - 修复一加 ColorOS（Android 17）上仅靠文本解析 `cmd companiondevice list` 获取不到 `associationId` 导致跳过 `VIRTUAL_DEVICE` 的问题：优先通过 `ICompanionDeviceManager` Binder 直接读取有效 `AssociationInfo`，放宽 self-managed（`null` MAC）文本匹配，补全多 profile 关联尝试与失败详情日志。
+  - 息屏诊断同步识别 Android 17 的 `isSleeping=true` 活动栈状态。
+- **主界面高德控制交互与待机画面优化**：
+  - 新增独立高德控制界面（`AmapControlActivity`）与主界面布局优化，同步优化待机渲染器与前台投屏服务状态流转。
+
+### 历史版本更新亮点（v0.3.0 ~ v0.3.13）
+
+- **Android 17 虚拟屏息屏黑屏修复（VirtualDevice 独立显示组）与 NWG150 熊猫底栏（v0.3.13）**：
   - 当系统在 Android 17+ 上将 `IDisplayManager.createVirtualDisplay` 强行拉回主屏 `DisplayGroup 0` 并清除 `FLAG_NEVER_BLANK` 时，自动通过 Shizuku 创建 `VirtualDevice`（配合 CDM 关联）托管虚拟屏，确保虚拟屏拥有独立 `DisplayGroup > 0` 与 `ALWAYS_UNLOCKED` 标志，息屏或锁屏后持续正常推流不黑屏。
-- **五羊本田 NWG150 底部避让区熊猫装饰底栏**：
   - 将 NWG150 底部 `96px` 避让区的纯黑背景升级为与原车白色时速条融合的浅冷白渐变底栏，并在白条左右两侧各绘制一只探头熊猫，兼顾高德导航防遮挡与仪表观感。
-
-### 历史版本更新亮点（v0.3.0 ~ v0.3.12）
 
 - **一加 ColorOS 息屏后车机黑屏修复（v0.3.12）**：
   - 一加 15（ColorOS / Android 17）会把虚拟屏留在主屏组，并且不能同时保留 `NEVER_BLANK` 与 `ALWAYS_UNLOCKED`。电源仍显示 ON，锁屏却把高德图层清掉，仪表收到黑画面，息屏诊断也会误报通过。

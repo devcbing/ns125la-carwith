@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -68,6 +69,8 @@ class CastingForegroundService : Service() {
     private lateinit var bleManager: DashboardBleManager
     private lateinit var displayManager: VirtualDisplayManager
     private lateinit var appPrefs: AppPrefs
+    private lateinit var locationProvider: DashboardLocationProvider
+    private var locationForeground = false
     private var surfaceScaler: GlSurfaceScaler? = null
     private var previewSurface: Surface? = null
     private var encoder: H264SurfaceEncoder? = null
@@ -177,8 +180,10 @@ class CastingForegroundService : Service() {
         p2pManager = P2pConnectionManager(this, ::emitLog)
         bleManager = DashboardBleManager(this, ::emitLog)
         displayManager = VirtualDisplayManager(this).apply { onLog = ::emitLog }
+        locationProvider = DashboardLocationProvider(this, ::emitLog)
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.notify_idle)))
+        enterForeground(notificationTextFor(connectionState, mirrorMode))
+        ensureDashboardLocation()
         DashboardNotificationListener.NotificationBridge.register { payload ->
             // Only overlay & forward real notifications while actively casting navigation to the dashboard
             if (connectionState != ConnectionState.CONNECTED || mirrorMode != MirrorMode.CASTING || !isDashboardStreaming) {
@@ -210,7 +215,8 @@ class CastingForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         isShuttingDown = false
-        startForeground(NOTIFICATION_ID, buildNotification(notificationTextFor(connectionState, mirrorMode)))
+        enterForeground(notificationTextFor(connectionState, mirrorMode))
+        ensureDashboardLocation()
         return START_NOT_STICKY
     }
 
@@ -602,6 +608,7 @@ class CastingForegroundService : Service() {
             reconfigureEncoderAndDisplay(targetW, targetH, currentFps, currentBitRate, keepDisplay = false)
         }
 
+        ensureDashboardLocation()
         server?.stop()
         val peerConnectedLogged = AtomicBoolean(false)
         var builtServer: CarbitServer? = null
@@ -685,6 +692,7 @@ class CastingForegroundService : Service() {
                     handleControlPlaneChanged(up)
                 }
             },
+            currentGpsFix = { locationProvider.fix },
             onLog = ::emitLog
         )
         builtServer = newServer
@@ -1384,6 +1392,27 @@ class CastingForegroundService : Service() {
         reconnectJob = null
     }
 
+    private fun enterForeground(text: String) {
+        val notification = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (locationForeground) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            startForeground(NOTIFICATION_ID, notification, types)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun ensureDashboardLocation() {
+        if (!::locationProvider.isInitialized) return
+        if (!locationProvider.start()) return
+        if (locationForeground) return
+        locationForeground = true
+        enterForeground(notificationTextFor(connectionState, mirrorMode))
+    }
+
     private fun updateState(newConnState: ConnectionState, newMirrorMode: MirrorMode) {
         connectionState = newConnState
         mirrorMode = newMirrorMode
@@ -1479,6 +1508,7 @@ class CastingForegroundService : Service() {
 
     override fun onDestroy() {
         isShuttingDown = true
+        if (::locationProvider.isInitialized) locationProvider.stop()
         bleManager.stopScanning()
         DashboardNotificationListener.NotificationBridge.unregister()
         disconnectDashboard(releaseDisplay = true, blocking = true)

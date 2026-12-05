@@ -144,4 +144,36 @@ class ProtocolUnitTest {
         assertTrue(json.contains("\"currentTimeZone\":\"Asia/Shanghai\""))
         assertTrue(json.contains("\"dateTime\":\"29.11.2026 11:16:37:415\""))
     }
+
+    @Test
+    fun carbitServer_queryGpsReply_statusFalseWhenNoFix() {
+        val json = String(CarbitServer.buildQueryGpsReply(null), StandardCharsets.UTF_8)
+        assertEquals("{\"status\":false}", json)
+    }
+
+    @Test
+    fun carbitServer_queryGpsReply_matchesOemFieldOrderAndUnits() {
+        val fix = DashboardGpsFix(
+            longitude = 120.15,
+            latitude = 30.25,
+            speedMps = 8.5,
+            altitudeMeters = 12.0,
+            courseDegrees = 90.0,
+            timeUtcMs = 1795922197415L,
+            province = "浙江省",
+            city = "杭州市",
+            district = "西湖区",
+            road = "灵隐路",
+            number = "1号",
+            poiName = "A\"口"
+        )
+        val json = String(CarbitServer.buildQueryGpsReply(fix), StandardCharsets.UTF_8)
+        assertEquals(
+            "{\"status\":true,\"longitude\":120.15,\"latitude\":30.25,\"speed\":8.5," +
+                "\"altitude\":12.0,\"course\":90.0,\"time\":1795922197415," +
+                "\"province\":\"浙江省\",\"city\":\"杭州市\",\"district\":\"西湖区\"," +
+                "\"road\":\"灵隐路\",\"number\":\"1号\",\"poiname\":\"A\\\"口\"}",
+            json
+        )
+    }
 }

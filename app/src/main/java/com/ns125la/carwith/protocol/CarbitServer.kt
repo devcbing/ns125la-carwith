@@ -36,6 +36,7 @@ class CarbitServer(
     private val onRequestKeyFrame: () -> Unit = {},
     private val onBindConflict: (port: Int, message: String) -> Unit = { _, _ -> },
     private val onControlPlaneChanged: (Boolean) -> Unit = {},
+    private val currentGpsFix: () -> DashboardGpsFix? = { null },
     private val onLog: (String) -> Unit
 ) {
     private data class EncodedFrame(
@@ -364,6 +365,25 @@ class CarbitServer(
                             CmdBaseHead(CMD_C2P_QUERY_TIME + 1, timeBytes).writeTo(output)
                         }
                         onLog("PXC ack 0x00010451 (已同步手机时间至仪表)")
+                    }
+                    CMD_C2P_QUERY_GPS -> {
+                        val fix = currentGpsFix()
+                        val payload = buildQueryGpsReply(fix)
+                        synchronized(pxcWriteLock) {
+                            CmdBaseHead(CMD_C2P_QUERY_GPS + 1, payload).writeTo(output)
+                        }
+                        if (fix == null) {
+                            onLog("PXC ack 0x00010431 (仪表请求定位，手机暂无定位 status=false)")
+                        } else {
+                            onLog(
+                                "PXC ack 0x00010431 (已回复定位 %.5f,%.5f 速度 %.1f m/s)".format(
+                                    java.util.Locale.US,
+                                    fix.latitude,
+                                    fix.longitude,
+                                    fix.speedMps
+                                )
+                            )
+                        }
                     }
                     CMD_C2P_REQUEST_PHONE_NOTIFY -> {
                         val enabled = runCatching {
@@ -732,6 +752,8 @@ class CarbitServer(
         private const val CMD_PXC_P2C_CHANNEL_INIT = 0x00020000
         private const val CMD_C2P_CHECK_SN = 0x000103E0
         private const val CMD_C2P_QUERY_TIME = 0x00010450
+        /** ECP_C2P_QUERY_GPS. Any dashboard that sends this gets the same reply. */
+        private const val CMD_C2P_QUERY_GPS = 0x00010430
         private const val CMD_P2C_CHECK_SN_RESULT = 0x000201C0
         private const val CMD_P2C_SWITCH_FRONT = 0x000201D0
         private const val CMD_PXC_UNSUPPORT = 0x80000010.toInt()
@@ -761,6 +783,39 @@ class CarbitServer(
                 append(",\"dateTime\":\"").append(escapeJson(dateTime)).append("\"}")
             }
             return json.toByteArray(StandardCharsets.UTF_8)
+        }
+
+        /**
+         * Builds the UTF-8 JSON payload for ECP_C2P_QUERY_GPS reply (0x00010431).
+         * Field order and units match OEM: speed is m/s, course is degrees, time is epoch ms.
+         * Missing fix is `{"status":false}` with no other fields.
+         */
+        fun buildQueryGpsReply(fix: DashboardGpsFix?): ByteArray {
+            val json = if (fix == null) {
+                "{\"status\":false}"
+            } else {
+                buildString {
+                    append("{\"status\":true")
+                    append(",\"longitude\":").append(jsonNumber(fix.longitude))
+                    append(",\"latitude\":").append(jsonNumber(fix.latitude))
+                    append(",\"speed\":").append(jsonNumber(fix.speedMps))
+                    append(",\"altitude\":").append(jsonNumber(fix.altitudeMeters))
+                    append(",\"course\":").append(jsonNumber(fix.courseDegrees))
+                    append(",\"time\":").append(fix.timeUtcMs)
+                    append(",\"province\":\"").append(escapeJson(fix.province)).append('"')
+                    append(",\"city\":\"").append(escapeJson(fix.city)).append('"')
+                    append(",\"district\":\"").append(escapeJson(fix.district)).append('"')
+                    append(",\"road\":\"").append(escapeJson(fix.road)).append('"')
+                    append(",\"number\":\"").append(escapeJson(fix.number)).append('"')
+                    append(",\"poiname\":\"").append(escapeJson(fix.poiName)).append("\"}")
+                }
+            }
+            return json.toByteArray(StandardCharsets.UTF_8)
+        }
+
+        private fun jsonNumber(value: Double): String {
+            if (!value.isFinite()) return "0"
+            return value.toString()
         }
 
         /**
@@ -818,3 +873,19 @@ class CarbitServer(
         }
     }
 }
+
+/** One GPS sample in the units ECP_C2P_QUERY_GPS expects. */
+data class DashboardGpsFix(
+    val longitude: Double,
+    val latitude: Double,
+    val speedMps: Double,
+    val altitudeMeters: Double,
+    val courseDegrees: Double,
+    val timeUtcMs: Long,
+    val province: String = "",
+    val city: String = "",
+    val district: String = "",
+    val road: String = "",
+    val number: String = "",
+    val poiName: String = ""
+)

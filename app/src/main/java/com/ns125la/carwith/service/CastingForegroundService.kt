@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -109,6 +110,9 @@ class CastingForegroundService : Service() {
     private var autoReconnecting = false
 
     @Volatile
+    private var reconnectHeldForCall = false
+
+    @Volatile
     var isDashboardStreaming: Boolean = false
         private set
 
@@ -125,6 +129,9 @@ class CastingForegroundService : Service() {
 
     val isAutoReconnecting: Boolean
         get() = autoReconnecting
+
+    val isReconnectHeldForCall: Boolean
+        get() = reconnectHeldForCall
 
     val isBleScanning: Boolean
         get() = ::bleManager.isInitialized && bleManager.isScanning()
@@ -1171,6 +1178,8 @@ class CastingForegroundService : Service() {
     }
 
     private fun notificationTextFor(conn: ConnectionState, mode: MirrorMode): String = when {
+        autoReconnecting && reconnectHeldForCall ->
+            "通话中 · 挂断后自动重连仪表"
         autoReconnecting && conn == ConnectionState.CONNECTING ->
             "车机连接已断开 · 正在自动重连"
         conn == ConnectionState.CONNECTING ->
@@ -1250,21 +1259,66 @@ class CastingForegroundService : Service() {
         val ssid = appPrefs.ssid
         val passphrase = appPrefs.passphrase
         reconnectJob = serviceScope.launch {
-            val deadline = SystemClock.elapsedRealtime() + CastLinkRecovery.MAX_WINDOW_MS
+            val sessionStart = SystemClock.elapsedRealtime()
+            var deadline = sessionStart + CastLinkRecovery.MAX_WINDOW_MS
             var attempt = 0
             var restored = false
+            var heldForCall = false
+            var consecutiveFailures = 0
+            var postCallAttempt = false
             try {
+                acquireWakeLock()
                 while (isActive && keepConnectionAlive && SystemClock.elapsedRealtime() < deadline) {
+                    val callTooLong = SystemClock.elapsedRealtime() - sessionStart >= CastLinkRecovery.MAX_CALL_HOLD_MS
+                    if (isPhoneCallActive() && !callTooLong) {
+                        if (!heldForCall) {
+                            heldForCall = true
+                            reconnectHeldForCall = true
+                            emitLog("检测到通话，暂停扫描仪表，挂断后自动重连（导航保持在后台）")
+                            p2pManager.dropP2pGroup()
+                            updateState(ConnectionState.CONNECTING, mirrorMode)
+                        }
+                        deadline = SystemClock.elapsedRealtime() + CastLinkRecovery.MAX_WINDOW_MS
+                        delay(CastLinkRecovery.CALL_POLL_MS)
+                        continue
+                    }
+                    if (heldForCall) {
+                        heldForCall = false
+                        reconnectHeldForCall = false
+                        consecutiveFailures = 0
+                        postCallAttempt = true
+                        val resumeReason = if (callTooLong) "通话持续过久，改为直接重连" else "通话已结束，等待无线恢复后重连仪表"
+                        emitLog(resumeReason)
+                        p2pManager.resetChannel()
+                        updateState(ConnectionState.CONNECTING, mirrorMode)
+                        delay(CastLinkRecovery.POST_CALL_SETTLE_MS)
+                        if (!keepConnectionAlive || !isActive) break
+                    } else if (consecutiveFailures > 0 &&
+                        consecutiveFailures % CastLinkRecovery.CHANNEL_RESET_AFTER_FAILURES == 0
+                    ) {
+                        emitLog("连续扫描未发现仪表，重置 Wi-Fi Direct 后再试")
+                        p2pManager.resetChannel()
+                        delay(500)
+                        if (!keepConnectionAlive || !isActive) break
+                    }
                     attempt++
                     emitLog("自动重连第 $attempt 次")
-                    if (attemptReconnect(dashboardIp, ssid, passphrase)) {
+                    val timeout = if (postCallAttempt) {
+                        postCallAttempt = false
+                        CastLinkRecovery.POST_CALL_P2P_TIMEOUT_MS
+                    } else {
+                        CastLinkRecovery.P2P_ATTEMPT_TIMEOUT_MS
+                    }
+                    if (attemptReconnect(dashboardIp, ssid, passphrase, timeout)) {
                         restored = true
                         break
                     }
+                    consecutiveFailures++
                     if (!keepConnectionAlive || !isActive) break
                     delay(CastLinkRecovery.retryDelayMs(attempt))
                 }
             } finally {
+                reconnectHeldForCall = false
                 reconnectJob = null
                 if (restored) {
                     autoReconnecting = false
@@ -1285,7 +1339,17 @@ class CastingForegroundService : Service() {
         }
     }
 
-    private suspend fun attemptReconnect(dashboardIp: String, ssid: String, passphrase: String): Boolean {
+    private fun isPhoneCallActive(): Boolean {
+        val mode = (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.mode ?: return false
+        return CastLinkRecovery.isCallAudioMode(mode)
+    }
+
+    private suspend fun attemptReconnect(
+        dashboardIp: String,
+        ssid: String,
+        passphrase: String,
+        p2pTimeoutMs: Long
+    ): Boolean {
         peerSeen.set(false)
         acquireWakeLock()
         updateState(ConnectionState.CONNECTING, mirrorMode)
@@ -1298,7 +1362,7 @@ class CastingForegroundService : Service() {
                 server != null
             }
             appPrefs.preferWifiP2p && p2pManager.hasP2pPermission() -> {
-                connectP2pAndServe(dashboardIp, ssid)
+                connectP2pAndServe(dashboardIp, ssid, p2pTimeoutMs)
             }
             ssid.isNotBlank() && passphrase.isNotBlank() -> {
                 connectApAndServe(dashboardIp, ssid, passphrase)
@@ -1318,12 +1382,12 @@ class CastingForegroundService : Service() {
         return false
     }
 
-    private suspend fun connectP2pAndServe(dashboardIp: String, ssid: String): Boolean {
+    private suspend fun connectP2pAndServe(dashboardIp: String, ssid: String, p2pTimeoutMs: Long): Boolean {
         return suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { p2pManager.cancelWifiP2pAttempt() }
             p2pManager.connectViaWifiP2p(
                 ssidHint = ssid,
-                timeoutMs = CastLinkRecovery.P2P_ATTEMPT_TIMEOUT_MS,
+                timeoutMs = p2pTimeoutMs,
                 onConnected = { network, localAddr, gwIp ->
                     if (!keepConnectionAlive) {
                         if (cont.isActive) cont.resume(false)
@@ -1386,6 +1450,7 @@ class CastingForegroundService : Service() {
 
     private fun cancelAutoReconnect() {
         autoReconnecting = false
+        reconnectHeldForCall = false
         controlLostJob?.cancel()
         controlLostJob = null
         reconnectJob?.cancel()

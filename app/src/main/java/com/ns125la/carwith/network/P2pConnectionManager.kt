@@ -198,15 +198,8 @@ class P2pConnectionManager(
         p2pTimeoutRunnable = timeoutTask
         mainHandler.postDelayed(timeoutTask, timeoutMs)
 
-        // Step 1: check if already in the target P2P group
-        mgr.requestGroupInfo(ch) { group ->
-            if (finished || attempt != p2pAttemptId) return@requestGroupInfo
-            if (group != null && matchesGroup(group, ssidHint)) {
-                onLog("检测到已加入目标 P2P 组 (${group.networkName})，直接复用链路")
-                verifyConnectionInfo()
-                return@requestGroupInfo
-            }
-            // Step 2: check cached peers & start fresh P2P discovery
+        fun beginDiscovery() {
+            if (finished || attempt != p2pAttemptId) return
             onLog("正在通过原生 Wi-Fi Direct 扫描仪表 (${ssidHint.ifBlank { "DIRECT-LA-*" }})...")
             mgr.requestPeers(ch) { list ->
                 tryConnectMatchingPeer(list.deviceList)
@@ -229,6 +222,32 @@ class P2pConnectionManager(
                     finishFailure("原生 P2P 扫描失败 (reason=$reason)")
                 }
             })
+        }
+
+        // A formed group with no p2p IPv4 is a zombie left by a phone call. Reusing it
+        // only burns the attempt waiting for an address that will not come back.
+        mgr.requestGroupInfo(ch) { group ->
+            if (finished || attempt != p2pAttemptId) return@requestGroupInfo
+            if (group != null && matchesGroup(group, ssidHint) && findLocalP2pAddress() != null) {
+                onLog("检测到已加入目标 P2P 组 (${group.networkName})，直接复用链路")
+                verifyConnectionInfo()
+                return@requestGroupInfo
+            }
+            if (group != null && matchesGroup(group, ssidHint)) {
+                onLog("目标 P2P 组仍在但本机地址已消失 (${group.networkName})，先拆除再扫描")
+                mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        beginDiscovery()
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        onLog("拆除残留 P2P 组失败 (reason=$reason)，继续扫描")
+                        beginDiscovery()
+                    }
+                })
+                return@requestGroupInfo
+            }
+            beginDiscovery()
         }
     }
 
@@ -429,6 +448,21 @@ class P2pConnectionManager(
         val mgr = manager ?: return
         val ch = channel ?: return
         runCatching { mgr.removeGroup(ch, null) }
+    }
+
+    /**
+     * Drops the group and opens a fresh WifiP2p channel.
+     * Honor leaves the old channel unable to discover peers after a call removes the p2p interface.
+     */
+    fun resetChannel() {
+        val mgr = manager
+        val ch = channel
+        cancelWifiP2pAttempt()
+        if (mgr != null && ch != null) {
+            runCatching { mgr.removeGroup(ch, null) }
+        }
+        channel = null
+        init()
     }
 
     /**

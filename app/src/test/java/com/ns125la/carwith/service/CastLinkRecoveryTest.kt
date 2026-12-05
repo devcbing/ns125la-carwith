@@ -31,4 +31,12 @@ class CastLinkRecoveryTest {
         assertEquals(3_000L, CastLinkRecovery.retryDelayMs(2))
         assertEquals(8_000L, CastLinkRecovery.retryDelayMs(3))
     }
+
+    @Test
+    fun callAudioMode_holdsOnlyForCellularRingAndOffHook() {
+        assertFalse(CastLinkRecovery.isCallAudioMode(0))
+        assertTrue(CastLinkRecovery.isCallAudioMode(CastLinkRecovery.AUDIO_MODE_RINGTONE))
+        assertTrue(CastLinkRecovery.isCallAudioMode(CastLinkRecovery.AUDIO_MODE_IN_CALL))
+        assertFalse(CastLinkRecovery.isCallAudioMode(3))
+    }
 }

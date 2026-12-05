@@ -349,10 +349,13 @@ class MainActivity : AppCompatActivity() {
             }
 
             CastingForegroundService.ConnectionState.CONNECTING -> {
-                sheetBinding.tvSheetSubtitle.text = if (isAutoReconnecting) {
-                    "正在自动重新连接车机，请稍候或取消当前连接。"
-                } else {
-                    "正在建立车机无线连接，连上后将自动进入仪表屏保。"
+                sheetBinding.tvSheetSubtitle.text = when {
+                    svc?.isReconnectHeldForCall == true ->
+                        "正在通话，已暂停扫描仪表。挂断后会自动重连，导航仍在后台运行。"
+                    isAutoReconnecting ->
+                        "正在自动重新连接车机，请稍候或取消当前连接。"
+                    else ->
+                        "正在建立车机无线连接，连上后将自动进入仪表屏保。"
                 }
 
                 sheetBinding.btnSheetPrimary.visibility = View.GONE
@@ -582,7 +585,11 @@ class MainActivity : AppCompatActivity() {
             CastingForegroundService.ConnectionState.CONNECTING -> {
                 dotColorRes = R.color.status_amber
                 titleText = vehicleName
-                subtitleText = if (isAutoReconnecting) "正在重新连接" else "正在连接"
+                subtitleText = when {
+                    svc?.isReconnectHeldForCall == true -> "通话中 · 挂断后重连"
+                    isAutoReconnecting -> "正在重新连接"
+                    else -> "正在连接"
+                }
                 startBreathingLight()
             }
             CastingForegroundService.ConnectionState.ERROR -> {

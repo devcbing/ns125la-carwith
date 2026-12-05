@@ -30,6 +30,8 @@ class VirtualDisplayManager(private val context: Context) {
     private var virtualDisplay: VirtualDisplay? = null
     private var shizukuDisplayManager: Any? = null
     private var shizukuDisplayCallback: Any? = null
+    private var shizukuVirtualDevice: Any? = null
+    private var shizukuVirtualDeviceToken: IBinder? = null
     private var shizukuDisplayId: Int = -1
     private val inputExecutor = Executors.newSingleThreadExecutor()
     private var cachedInputManager: Any? = null
@@ -251,6 +253,8 @@ class VirtualDisplayManager(private val context: Context) {
             )
             var chosenId = -1
             var chosenCallback: Any? = null
+            var chosenVirtualDevice: Any? = null
+            var chosenVirtualDeviceToken: IBinder? = null
             var modeTag = ""
             var unsafeFallback: DisplayAttempt? = null
 
@@ -280,6 +284,38 @@ class VirtualDisplayManager(private val context: Context) {
                         "虚拟屏 (${attempt.tag}, id=$createdId) 未能同时保持亮屏与忽略锁屏，释放并尝试下一方案"
                     )
                     releaseQuietly(createdCb)
+
+                    // On Android 17+, IDisplayManager.createVirtualDisplay forces OWN/DEVICE_GROUP
+                    // displays back into Group 0 and clears FLAG_NEVER_BLANK. Creating the display
+                    // under a shell-owned VirtualDevice (with CDM association) gives it a dedicated
+                    // DisplayGroup > 0 and ALWAYS_UNLOCKED so phone sleep/keyguard never blanks it.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        onLog?.invoke("改为尝试 VIRTUAL_DEVICE（独立虚拟设备显示组）")
+                        val vdmResult = createDisplayViaVirtualDevice(
+                            width = width,
+                            height = height,
+                            dpi = dpi,
+                            surface = surface,
+                            newCallback = ::newCallback
+                        )
+                        if (vdmResult != null) {
+                            val vdmInspected = inspectDisplayFlags(vdmResult.displayId, "VIRTUAL_DEVICE")
+                            if (vdmInspected != null && vdmInspected.keepsPictureWhilePhoneSleeps()) {
+                                chosenId = vdmResult.displayId
+                                chosenCallback = vdmResult.callback
+                                chosenVirtualDevice = vdmResult.virtualDevice
+                                chosenVirtualDeviceToken = vdmResult.token
+                                modeTag = "VIRTUAL_DEVICE"
+                                break
+                            }
+                            onLog?.invoke(
+                                "虚拟屏 (VIRTUAL_DEVICE, id=${vdmResult.displayId}) 未获得独立显示组或常亮锁屏标志，释放并继续回退"
+                            )
+                            releaseQuietly(vdmResult.callback)
+                            closeVirtualDeviceQuietly(vdmResult.virtualDevice)
+                        }
+                    }
+
                     if (index < attempts.lastIndex) {
                         onLog?.invoke("改为尝试 ${attempts[index + 1].tag}")
                     }
@@ -326,10 +362,13 @@ class VirtualDisplayManager(private val context: Context) {
             if (chosenId > 0 && chosenCallback != null) {
                 shizukuDisplayManager = idm
                 shizukuDisplayCallback = chosenCallback
+                shizukuVirtualDevice = chosenVirtualDevice
+                shizukuVirtualDeviceToken = chosenVirtualDeviceToken
                 shizukuDisplayId = chosenId
                 Log.i("VirtualDisplay", "Created privileged VirtualDisplay id=$chosenId ($modeTag)")
                 onLog?.invoke("已通过 Shizuku 创建特权虚拟屏 (id=$chosenId, $modeTag)")
             } else {
+                closeVirtualDeviceQuietly(chosenVirtualDevice)
                 onLog?.invoke("Shizuku 特权虚拟屏返回无效 id=$chosenId，将降级为普通虚拟屏")
             }
             chosenId
@@ -338,6 +377,240 @@ class VirtualDisplayManager(private val context: Context) {
             Log.w("VirtualDisplay", "createPrivilegedDisplayViaShizuku failed, falling back", t)
             onLog?.invoke("Shizuku 特权虚拟屏创建失败，降级为普通虚拟屏: ${cause.javaClass.simpleName}: ${cause.message}")
             -1
+        }
+    }
+
+    private data class VirtualDeviceDisplayResult(
+        val displayId: Int,
+        val callback: Any,
+        val virtualDevice: Any,
+        val token: IBinder
+    )
+
+    private fun createDisplayViaVirtualDevice(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface,
+        newCallback: () -> Any
+    ): VirtualDeviceDisplayResult? {
+        var virtualDevice: Any? = null
+        return try {
+            val associationId = ensureShellCdmAssociationId()
+            if (associationId == null) {
+                onLog?.invoke("VIRTUAL_DEVICE 创建跳过：未能获取 com.android.shell 的 CDM associationId")
+                return null
+            }
+
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val rawBinder = getService.invoke(null, "virtualdevice") as? IBinder ?: run {
+                onLog?.invoke("VIRTUAL_DEVICE 创建跳过：系统未提供 virtualdevice 服务")
+                return null
+            }
+            val wrapped = ShizukuBinderWrapper(rawBinder)
+            val vdmStub = Class.forName("android.companion.virtual.IVirtualDeviceManager\$Stub")
+            val ivdm = vdmStub.getMethod("asInterface", IBinder::class.java).invoke(null, wrapped)
+                ?: return null
+
+            val paramsBuilderClass = Class.forName("android.companion.virtual.VirtualDeviceParams\$Builder")
+            val paramsBuilder = paramsBuilderClass.getConstructor().newInstance()
+            // VirtualDeviceParams.LOCK_STATE_ALWAYS_UNLOCKED = 1
+            runCatching {
+                paramsBuilderClass.getMethod("setLockState", Int::class.javaPrimitiveType)
+                    .invoke(paramsBuilder, 1)
+            }
+            runCatching {
+                paramsBuilderClass.getMethod("setName", String::class.java)
+                    .invoke(paramsBuilder, "NS125LA-CastDevice")
+            }
+            val params = paramsBuilderClass.getMethod("build").invoke(paramsBuilder)
+
+            val createDeviceMethod = ivdm.javaClass.methods.firstOrNull { m ->
+                m.name == "createVirtualDevice" &&
+                    m.parameterTypes.any { it.name == "android.companion.virtual.VirtualDeviceParams" }
+            } ?: ivdm.javaClass.methods.firstOrNull { it.name == "createVirtualDevice" }
+                ?: run {
+                    onLog?.invoke("VIRTUAL_DEVICE 创建跳过：未找到 IVirtualDeviceManager.createVirtualDevice")
+                    return null
+                }
+
+            val token = android.os.Binder()
+            val createDeviceArgs = Array<Any?>(createDeviceMethod.parameterTypes.size) { idx ->
+                val pt = createDeviceMethod.parameterTypes[idx]
+                when {
+                    pt == IBinder::class.java || pt.name == "android.os.IBinder" -> token
+                    pt.name == "android.content.AttributionSource" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                        android.content.AttributionSource.Builder(2000)
+                            .setPackageName("com.android.shell")
+                            .build()
+                    }
+                    pt == String::class.java -> "com.android.shell"
+                    pt == Int::class.javaPrimitiveType -> associationId
+                    pt.name == "android.companion.virtual.VirtualDeviceParams" -> params
+                    pt.isInterface && pt.name.startsWith("android.companion.virtual.") -> {
+                        createNoOpBinderProxy(pt)
+                    }
+                    else -> null
+                }
+            }
+            virtualDevice = createDeviceMethod.invoke(ivdm, *createDeviceArgs)
+            if (virtualDevice == null) {
+                onLog?.invoke("VIRTUAL_DEVICE 创建失败：createVirtualDevice 返回 null")
+                return null
+            }
+
+            val cb = newCallback()
+            val vdmFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED or
+                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED or
+                VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP
+            val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
+            val builder = builderClass.getConstructor(
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).newInstance("NS125LA-CastDisplay", width, height, dpi)
+            builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, vdmFlags)
+            builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
+            val config = builderClass.getMethod("build").invoke(builder)
+
+            // Android 16 QPR2 / Android 17 moved createVirtualDisplay onto IVirtualDevice;
+            // Android 14–16 expose it on IVirtualDeviceManager. Support both.
+            val ivdAsBinder = virtualDevice.javaClass.getMethod("asBinder").invoke(virtualDevice) as? IBinder
+            val wrappedIvd = if (ivdAsBinder != null) {
+                val ivdStub = Class.forName("android.companion.virtual.IVirtualDevice\$Stub")
+                ivdStub.getMethod("asInterface", IBinder::class.java)
+                    .invoke(null, ShizukuBinderWrapper(ivdAsBinder))
+            } else null
+
+            val ivdCreateDisplay = wrappedIvd?.javaClass?.methods?.firstOrNull { m ->
+                m.name == "createVirtualDisplay" &&
+                    m.parameterTypes.any { it.name == "android.hardware.display.VirtualDisplayConfig" }
+            }
+            val createdId: Int = if (ivdCreateDisplay != null) {
+                val args = Array<Any?>(ivdCreateDisplay.parameterTypes.size) { idx ->
+                    val pt = ivdCreateDisplay.parameterTypes[idx]
+                    when {
+                        pt.name == "android.hardware.display.VirtualDisplayConfig" -> config
+                        pt.name == "android.hardware.display.IVirtualDisplayCallback" -> cb
+                        pt == String::class.java -> "com.android.shell"
+                        else -> null
+                    }
+                }
+                (ivdCreateDisplay.invoke(wrappedIvd, *args) as? Int) ?: -1
+            } else {
+                val createDisplayMethod = ivdm.javaClass.methods.firstOrNull { m ->
+                    m.name == "createVirtualDisplay" &&
+                        m.parameterTypes.any { it.name == "android.hardware.display.VirtualDisplayConfig" }
+                } ?: run {
+                    onLog?.invoke("VIRTUAL_DEVICE 创建跳过：未找到 createVirtualDisplay 接口")
+                    closeVirtualDeviceQuietly(virtualDevice)
+                    return null
+                }
+                val createDisplayArgs = Array<Any?>(createDisplayMethod.parameterTypes.size) { idx ->
+                    val pt = createDisplayMethod.parameterTypes[idx]
+                    when {
+                        pt.name == "android.hardware.display.VirtualDisplayConfig" -> config
+                        pt.name == "android.hardware.display.IVirtualDisplayCallback" -> cb
+                        pt.name == "android.companion.virtual.IVirtualDevice" -> virtualDevice
+                        pt == String::class.java -> "com.android.shell"
+                        else -> null
+                    }
+                }
+                (createDisplayMethod.invoke(ivdm, *createDisplayArgs) as? Int) ?: -1
+            }
+
+            if (createdId <= 0) {
+                onLog?.invoke("VIRTUAL_DEVICE 创建虚拟屏失败：返回 id=$createdId")
+                closeVirtualDeviceQuietly(virtualDevice)
+                return null
+            }
+            VirtualDeviceDisplayResult(
+                displayId = createdId,
+                callback = cb,
+                virtualDevice = virtualDevice,
+                token = token
+            )
+        } catch (t: Throwable) {
+            val cause = t.cause ?: t
+            Log.w("VirtualDisplay", "createDisplayViaVirtualDevice failed", cause)
+            onLog?.invoke("VIRTUAL_DEVICE 创建失败: ${cause.javaClass.simpleName}: ${cause.message}")
+            closeVirtualDeviceQuietly(virtualDevice)
+            null
+        }
+    }
+
+    private fun ensureShellCdmAssociationId(): Int? {
+        val pkg = "com.android.shell"
+        val mac = SHELL_CDM_MAC_ADDRESS
+        val existingList = runShizukuCmdWithOutput(arrayOf("cmd", "companiondevice", "list", "0"))
+        parseCdmAssociationId(existingList, pkg, mac)?.let { return it }
+
+        val associateCmds = listOf(
+            arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_APP_STREAMING", "true"),
+            arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_APP_STREAMING"),
+            arrayOf("cmd", "companiondevice", "associate", "0", pkg, mac, "android.app.role.COMPANION_DEVICE_NEARBY_DEVICE_STREAMING")
+        )
+        for (cmd in associateCmds) {
+            val out = runShizukuCmdWithOutput(cmd)
+            val refreshed = runShizukuCmdWithOutput(arrayOf("cmd", "companiondevice", "list", "0"))
+            parseCdmAssociationId(refreshed, pkg, mac)?.let { id ->
+                onLog?.invoke("已创建 shell CDM 关联 (associationId=$id)")
+                return id
+            }
+            Log.w("VirtualDisplay", "CDM associate attempt failed: ${out.trim()}")
+        }
+        return null
+    }
+
+    private fun createNoOpBinderProxy(interfaceClass: Class<*>): Any {
+        val descriptor = interfaceClass.name
+        val binder = object : android.os.Binder() {
+            override fun onTransact(
+                code: Int,
+                data: android.os.Parcel,
+                reply: android.os.Parcel?,
+                flags: Int
+            ): Boolean {
+                if (code == INTERFACE_TRANSACTION) {
+                    reply?.writeString(descriptor)
+                    return true
+                }
+                if (reply != null && (flags and FLAG_ONEWAY) == 0) {
+                    reply.writeNoException()
+                }
+                return true
+            }
+        }
+        return java.lang.reflect.Proxy.newProxyInstance(
+            interfaceClass.classLoader,
+            arrayOf(interfaceClass)
+        ) { _, method, _ ->
+            when (method.name) {
+                "asBinder" -> binder
+                "toString" -> "NS125LA-${interfaceClass.simpleName}"
+                "hashCode" -> binder.hashCode()
+                "equals" -> false
+                else -> null
+            }
+        }
+    }
+
+    private fun closeVirtualDeviceQuietly(virtualDevice: Any?) {
+        if (virtualDevice == null) return
+        runCatching {
+            val asBinder = virtualDevice.javaClass.getMethod("asBinder").invoke(virtualDevice) as? IBinder
+            if (asBinder != null && isShizukuReady()) {
+                val stub = Class.forName("android.companion.virtual.IVirtualDevice\$Stub")
+                val wrappedIvd = stub.getMethod("asInterface", IBinder::class.java)
+                    .invoke(null, ShizukuBinderWrapper(asBinder))
+                wrappedIvd?.javaClass?.getMethod("close")?.invoke(wrappedIvd)
+                return
+            }
+            virtualDevice.javaClass.getMethod("close").invoke(virtualDevice)
         }
     }
 
@@ -663,7 +936,7 @@ class VirtualDisplayManager(private val context: Context) {
             echo "=== 4. WINDOWS ==="
             dumpsys window windows | grep -iE -B 1 -A 2 'mDisplayId=$targetId |displayId=$targetId,' | head -n 30
             echo "=== 5. ACTIVITY ==="
-            dumpsys activity activities | awk 'index(\$0, "Display #$targetId"){p=1} index(\$0, "Display #") && index(\$0, "Display #$targetId")==0{p=0} p' | head -n 40
+            dumpsys activity activities | awk 'index(${'$'}0, "Display #$targetId"){p=1} index(${'$'}0, "Display #") && index(${'$'}0, "Display #$targetId")==0{p=0} p' | head -n 40
             echo "=== 6. WIN DETAIL ==="
             dumpsys window windows | grep -A 24 'mDisplayId=$targetId ' | head -n 80
             input keyevent 224
@@ -882,12 +1155,15 @@ class VirtualDisplayManager(private val context: Context) {
         val vd = virtualDisplay
         val idm = shizukuDisplayManager
         val cb = shizukuDisplayCallback
+        val vdev = shizukuVirtualDevice
         val id = displayId
         virtualDisplay = null
         shizukuDisplayManager = null
         shizukuDisplayCallback = null
+        shizukuVirtualDevice = null
+        shizukuVirtualDeviceToken = null
         shizukuDisplayId = -1
-        if (vd == null && (idm == null || cb == null)) return
+        if (vd == null && (idm == null || cb == null) && vdev == null) return
 
         val cleanup: () -> Unit = {
             if (id > 0 && isShizukuReady()) {
@@ -902,6 +1178,7 @@ class VirtualDisplayManager(private val context: Context) {
                     rel.invoke(idm, cb)
                 }
             }
+            closeVirtualDeviceQuietly(vdev)
             runCatching { vd?.release() }
             Unit
         }
@@ -997,7 +1274,24 @@ class VirtualDisplayManager(private val context: Context) {
             }.getOrNull().orEmpty()
         }
 
+        internal fun parseCdmAssociationId(
+            listOutput: String,
+            packageName: String,
+            macAddress: String
+        ): Int? {
+            for (line in listOutput.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                if (!trimmed.contains(packageName, ignoreCase = false)) continue
+                if (!trimmed.contains(macAddress, ignoreCase = true)) continue
+                Regex("^(\\d+)\\b").find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+                Regex("\\bid=(\\d+)\\b").find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+            }
+            return null
+        }
+
         // Hidden DisplayManager flags
+        private const val SHELL_CDM_MAC_ADDRESS = "02:00:4e:53:12:5a"
         private const val VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD = 1 shl 5
         private const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         private const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10

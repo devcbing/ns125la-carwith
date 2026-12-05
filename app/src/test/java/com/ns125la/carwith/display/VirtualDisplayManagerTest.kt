@@ -109,4 +109,34 @@ class VirtualDisplayManagerTest {
         assertTrue(flags.keepsPictureWhilePhoneSleeps())
         assertFalse(flags.blanksWhenPhoneSleeps())
     }
+
+    @Test
+    fun parseCdmAssociationId_parsesPipeAndSpaceFormats() {
+        val pipeOutput = """
+            Max ID: 3
+            Association ID | Package Name | Mac Address
+            2 | com.example.other | 11:22:33:44:55:66
+            3 | com.android.shell | 02:00:4E:53:12:5A
+        """.trimIndent()
+        assertEquals(
+            3,
+            VirtualDisplayManager.parseCdmAssociationId(pipeOutput, "com.android.shell", "02:00:4e:53:12:5a")
+        )
+
+        val spaceOutput = """
+            7 com.android.shell 02:00:4e:53:12:5a
+        """.trimIndent()
+        assertEquals(
+            7,
+            VirtualDisplayManager.parseCdmAssociationId(spaceOutput, "com.android.shell", "02:00:4e:53:12:5a")
+        )
+
+        val emptyOutput = """
+            Max ID: 0
+            Association ID | Package Name | Mac Address
+        """.trimIndent()
+        assertNull(
+            VirtualDisplayManager.parseCdmAssociationId(emptyOutput, "com.android.shell", "02:00:4e:53:12:5a")
+        )
+    }
 }

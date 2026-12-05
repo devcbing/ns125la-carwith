@@ -61,6 +61,8 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     private var overlayAspect = 112f / 640f
     private var standbyTexId = 0
     private var standbyActive = false
+    private var bottomBandTexId = 0
+    private var hasBottomBandTex = false
     private val overlayVertexBuffer: FloatBuffer = createFloatBuffer(FloatArray(8))
     private val overlayTexCoordBuffer: FloatBuffer = createFloatBuffer(
         floatArrayOf(
@@ -161,7 +163,7 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     }
 
     /**
-     * Reserves a solid black band at the bottom of the encoded dashboard frame (in encoder pixels)
+     * Reserves a decorated band at the bottom of the encoded dashboard frame (in encoder pixels)
      * and shifts the mirrored content upward, preventing dashboard bottom overlays (e.g. NWG150
      * speedometer pill) from covering Amap's bottom navigation bar. Preview surface is unaffected.
      */
@@ -170,6 +172,53 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         if (encoderBottomInsetPx == clamped) return
         encoderBottomInsetPx = clamped
         requestRedrawToEncoder()
+    }
+
+    /**
+     * Uploads an optional 2D texture drawn into the bottom inset band of the encoder stream.
+     * Pass null to fall back to a solid black band.
+     */
+    fun setEncoderBottomBandBitmap(bitmap: Bitmap?) {
+        if (released.get()) {
+            bitmap?.recycle()
+            return
+        }
+        glHandler.post {
+            try {
+                if (released.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return@post
+                makePbufferCurrent()
+                if (bitmap != null) {
+                    if (bottomBandTexId == 0) {
+                        val ids = IntArray(1)
+                        GLES20.glGenTextures(1, ids, 0)
+                        bottomBandTexId = ids[0]
+                    }
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bottomBandTexId)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                    hasBottomBandTex = true
+                } else {
+                    hasBottomBandTex = false
+                }
+                if (encoderEglSurface != EGL14.EGL_NO_SURFACE && (standbyActive || hasFrame)) {
+                    val nowNs = System.nanoTime()
+                    val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
+                    if (drawToEncoderSurface(ptsNs)) {
+                        lastEncoderDrawNs = nowNs
+                        lastEncoderPtsNs = ptsNs
+                    } else {
+                        destroySurface(encoderEglSurface)
+                        encoderEglSurface = EGL14.EGL_NO_SURFACE
+                    }
+                    makePbufferCurrent()
+                }
+            } finally {
+                runCatching { bitmap?.recycle() }
+            }
+        }
     }
 
     /**
@@ -370,7 +419,12 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                     GLES20.glDeleteTextures(1, intArrayOf(standbyTexId), 0)
                     standbyTexId = 0
                 }
+                if (bottomBandTexId != 0) {
+                    GLES20.glDeleteTextures(1, intArrayOf(bottomBandTexId), 0)
+                    bottomBandTexId = 0
+                }
                 standbyActive = false
+                hasBottomBandTex = false
                 if (program != 0) {
                     GLES20.glDeleteProgram(program)
                     program = 0
@@ -569,12 +623,30 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         val contentH = (h - bottomInset).coerceAtLeast(1)
 
         if (bottomInset > 0) {
-            GLES20.glViewport(0, 0, w, h)
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            if (hasBottomBandTex && bottomBandTexId != 0 && overlayProgram != 0) {
+                GLES20.glViewport(0, 0, w, bottomInset)
+                GLES20.glUseProgram(overlayProgram)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bottomBandTexId)
+
+                GLES20.glEnableVertexAttribArray(overlayPosLoc)
+                GLES20.glVertexAttribPointer(overlayPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+                GLES20.glEnableVertexAttribArray(overlayTexLoc)
+                GLES20.glVertexAttribPointer(overlayTexLoc, 2, GLES20.GL_FLOAT, false, 0, overlayTexCoordBuffer)
+
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+                GLES20.glDisableVertexAttribArray(overlayPosLoc)
+                GLES20.glDisableVertexAttribArray(overlayTexLoc)
+            } else {
+                GLES20.glViewport(0, 0, w, h)
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            }
         }
 
-        // OpenGL origin is bottom-left: y = bottomInset shifts content upward above the black band.
+        // OpenGL origin is bottom-left: y = bottomInset shifts content upward above the bottom band.
         GLES20.glViewport(0, bottomInset, w, contentH)
         GLES20.glUseProgram(program)
 

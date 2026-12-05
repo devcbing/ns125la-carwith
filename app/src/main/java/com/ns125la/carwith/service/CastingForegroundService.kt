@@ -18,6 +18,7 @@ import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.encoder.BannerBitmapRenderer
+import com.ns125la.carwith.encoder.BottomBandBitmapRenderer
 import com.ns125la.carwith.encoder.GlSurfaceScaler
 import com.ns125la.carwith.encoder.H264SurfaceEncoder
 import com.ns125la.carwith.encoder.StandbyBitmapRenderer
@@ -711,7 +712,16 @@ class CastingForegroundService : Service() {
             val bottomInset = if (isStandbyCasting) 0 else resolveDashboardBottomInsetPx(encH)
             scaler.setEncoderBottomInsetPx(bottomInset)
             if (bottomInset > 0) {
-                emitLog("已启用 NWG150 底部避让: bottomInset=${bottomInset}px (有效投屏区 ${encW}x${encH - bottomInset})")
+                scaler.setEncoderBottomBandBitmap(
+                    BottomBandBitmapRenderer.render(
+                        context = this,
+                        width = encW,
+                        height = bottomInset
+                    )
+                )
+                emitLog("已启用 NWG150 底部避让与熊猫底栏: bottomInset=${bottomInset}px (有效投屏区 ${encW}x${encH - bottomInset})")
+            } else {
+                scaler.setEncoderBottomBandBitmap(null)
             }
             val enc = H264SurfaceEncoder(encW, encH, fps, bitRate) { nal, ts, isKeyFrame ->
                 if (!isPortraitMode || isStandbyCasting) {
@@ -741,6 +751,8 @@ class CastingForegroundService : Service() {
                 encoder = null
             }
         } else {
+            scaler.setEncoderBottomInsetPx(0)
+            scaler.setEncoderBottomBandBitmap(null)
             scaler.setEncoderStandbyBitmap(null)
             scaler.setEncoderSurface(null)
             encoder = null

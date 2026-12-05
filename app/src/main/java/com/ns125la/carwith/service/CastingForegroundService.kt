@@ -109,13 +109,6 @@ class CastingForegroundService : Service() {
     var isDashboardStreaming: Boolean = false
         private set
 
-    @Volatile
-    var inPortraitSubPage: Boolean = false
-        private set
-
-    @Volatile
-    private var resumeCastAfterPortrait = false
-
     private var reconnectJob: Job? = null
     private var linkWatchJob: Job? = null
     private var controlLostJob: Job? = null
@@ -130,10 +123,16 @@ class CastingForegroundService : Service() {
     val isAutoReconnecting: Boolean
         get() = autoReconnecting
 
+    val isBleScanning: Boolean
+        get() = ::bleManager.isInitialized && bleManager.isScanning()
+
+    val isBlePreConnecting: Boolean
+        get() = preConnecting
+
     val isStandbyCasting: Boolean
         get() = connectionState == ConnectionState.CONNECTED &&
             isDashboardStreaming &&
-            (mirrorMode == MirrorMode.STANDBY || inPortraitSubPage)
+            (mirrorMode == MirrorMode.STANDBY || isPortraitMode)
 
     @Volatile
     var connectionState: ConnectionState = ConnectionState.DISCONNECTED
@@ -149,13 +148,13 @@ class CastingForegroundService : Service() {
     private var currentFps: Int = 30
     private var currentBitRate: Int = 3_000_000
 
-    var isPortraitMode: Boolean = false
+    var isPortraitMode: Boolean = true
         private set
 
-    var currentWidth: Int = 800 * LANDSCAPE_RENDER_SCALE
+    var currentWidth: Int = PORTRAIT_WIDTH
         private set
 
-    var currentHeight: Int = 480 * LANDSCAPE_RENDER_SCALE
+    var currentHeight: Int = PORTRAIT_HEIGHT
         private set
 
     val isVirtualDisplayActive: Boolean
@@ -171,6 +170,7 @@ class CastingForegroundService : Service() {
             }
         }
         appPrefs = AppPrefs(this)
+        initEstimatedPortraitSize()
         p2pManager = P2pConnectionManager(this, ::emitLog)
         bleManager = DashboardBleManager(this, ::emitLog)
         displayManager = VirtualDisplayManager(this).apply { onLog = ::emitLog }
@@ -324,6 +324,7 @@ class CastingForegroundService : Service() {
     fun startBleAutoPreConnect() {
         if (!appPrefs.autoPreConnect || !appPrefs.hasVehicleConfig) {
             bleManager.stopScanning()
+            stateListener?.invoke(connectionState, mirrorMode)
             return
         }
         if (connectionState == ConnectionState.CONNECTED || connectionState == ConnectionState.CONNECTING) {
@@ -341,10 +342,12 @@ class CastingForegroundService : Service() {
                 }
             }
         }
+        stateListener?.invoke(connectionState, mirrorMode)
     }
 
     fun stopBleAutoPreConnect() {
         bleManager.stopScanning()
+        stateListener?.invoke(connectionState, mirrorMode)
     }
 
     /**
@@ -361,10 +364,12 @@ class CastingForegroundService : Service() {
             return
         }
         preConnecting = true
+        stateListener?.invoke(connectionState, mirrorMode)
 
         val existingAddr = p2pManager.findLocalP2pAddress()
         if (existingAddr != null) {
             preConnecting = false
+            stateListener?.invoke(connectionState, mirrorMode)
             emitLog("预连：检测到已有 p2p 网卡 IP (${existingAddr.hostAddress})，直接建立协议通道")
             val p2pNet = p2pManager.findWifiOrP2pNetwork()
             val targetIp = resolveTargetDashboardIp(dashboardIp, existingAddr, null)
@@ -374,6 +379,7 @@ class CastingForegroundService : Service() {
 
         if (!appPrefs.preferWifiP2p || !p2pManager.hasP2pPermission()) {
             preConnecting = false
+            stateListener?.invoke(connectionState, mirrorMode)
             emitLog("预连：未启用原生 P2P 或缺少附近 Wi-Fi 权限，等待手动点击连接或投屏")
             return
         }
@@ -385,6 +391,7 @@ class CastingForegroundService : Service() {
                 preConnecting = false
                 val targetIp = resolveTargetDashboardIp(dashboardIp, localAddr, gwIp)
                 serviceScope.launch {
+                    stateListener?.invoke(connectionState, mirrorMode)
                     if (connectionState == ConnectionState.DISCONNECTED || connectionState == ConnectionState.ERROR) {
                         bleManager.stopScanning()
                         startServerAndEncoder(localAddr, targetIp, network, isPreConnect = true)
@@ -394,6 +401,9 @@ class CastingForegroundService : Service() {
             onFailed = { reason ->
                 preConnecting = false
                 emitLog("后台静默预连未完成（不影响手动连接）: $reason")
+                serviceScope.launch {
+                    stateListener?.invoke(connectionState, mirrorMode)
+                }
             }
         )
     }
@@ -533,12 +543,6 @@ class CastingForegroundService : Service() {
             keepConnectionAlive = true
             acquireWakeLock()
             stopStandbyAnimation()
-            if (inPortraitSubPage) {
-                resumeCastAfterPortrait = true
-                emitLog("当前处于竖屏选点子页面，退出后将自动切回横屏并开始投屏")
-                updateState(ConnectionState.CONNECTED, MirrorMode.CASTING)
-                return
-            }
             if (isPortraitMode) {
                 setOrientation(false)
             } else if (encoder == null) {
@@ -560,10 +564,9 @@ class CastingForegroundService : Service() {
      */
     fun pauseCasting() {
         userPausedCast = true
-        resumeCastAfterPortrait = false
         mirrorMode = MirrorMode.STANDBY
         if (connectionState == ConnectionState.CONNECTED && isDashboardStreaming) {
-            enableStandbyStream(pausedByUser = true, isPortraitOp = inPortraitSubPage)
+            enableStandbyStream(pausedByUser = true, isPortraitOp = isPortraitMode)
             emitLog("已暂停导航投屏，车机切换至动态屏保（保持连接）")
         } else {
             emitLog("已暂停投屏")
@@ -582,6 +585,7 @@ class CastingForegroundService : Service() {
         releaseWakeLock()
         updateState(ConnectionState.ERROR, MirrorMode.STANDBY)
         errorListener?.invoke(message)
+        startBleAutoPreConnect()
     }
 
     private fun startServerAndEncoder(
@@ -629,10 +633,10 @@ class CastingForegroundService : Service() {
                     isDashboardStreaming = streaming
                     if (streaming) {
                         acquireWakeLock()
-                        if (mirrorMode == MirrorMode.STANDBY || inPortraitSubPage) {
+                        if (mirrorMode == MirrorMode.STANDBY || isPortraitMode) {
                             enableStandbyStream(
-                                pausedByUser = userPausedCast || inPortraitSubPage,
-                                isPortraitOp = inPortraitSubPage
+                                pausedByUser = userPausedCast || (mirrorMode == MirrorMode.CASTING && isPortraitMode),
+                                isPortraitOp = isPortraitMode
                             )
                         } else {
                             stopStandbyAnimation()
@@ -697,67 +701,25 @@ class CastingForegroundService : Service() {
     private var customPortraitWidth: Int = PORTRAIT_WIDTH
     private var customPortraitHeight: Int = PORTRAIT_HEIGHT
 
-    /**
-     * Enters the full-screen portrait Amap sub-page.
-     * - Resizes the VirtualDisplay to match the phone's portrait screen aspect ratio.
-     * - Automatically switches the dashboard stream to the animated standby screen while
-     *   remembering whether casting was active so exiting resumes casting seamlessly.
-     */
-    fun enterPortraitControl(viewWidth: Int, viewHeight: Int) {
-        if (viewWidth > 0 && viewHeight > 0) {
-            val ratio = viewHeight.toDouble() / viewWidth.toDouble()
-            customPortraitWidth = PORTRAIT_WIDTH
-            customPortraitHeight = ((PORTRAIT_WIDTH * ratio).toInt() and 1.inv()).coerceIn(1280, 2240)
+    private fun initEstimatedPortraitSize() {
+        val dm = resources.displayMetrics
+        val screenW = minOf(dm.widthPixels, dm.heightPixels)
+        val screenH = maxOf(dm.widthPixels, dm.heightPixels)
+        if (screenW <= 0 || screenH <= 0) return
+        // Subtract approximate status bar + compact AmapControlActivity top bar (~88dp)
+        val reservedPx = (88f * dm.density).toInt()
+        val usableH = (screenH - reservedPx).coerceAtLeast(screenW)
+        val ratio = usableH.toDouble() / screenW.toDouble()
+        customPortraitWidth = PORTRAIT_WIDTH
+        customPortraitHeight = ((PORTRAIT_WIDTH * ratio).toInt() and 1.inv()).coerceIn(1280, 2240)
+        if (isPortraitMode) {
+            currentWidth = customPortraitWidth
+            currentHeight = customPortraitHeight
         }
-        if (inPortraitSubPage) {
-            if (displayManager.displayId > 0 &&
-                (currentWidth != customPortraitWidth || currentHeight != customPortraitHeight)
-            ) {
-                reconfigureEncoderAndDisplay(
-                    customPortraitWidth,
-                    customPortraitHeight,
-                    currentFps,
-                    currentBitRate,
-                    keepDisplay = true
-                )
-            }
-            return
-        }
-        inPortraitSubPage = true
-        resumeCastAfterPortrait = (mirrorMode == MirrorMode.CASTING)
-        if (connectionState == ConnectionState.CONNECTED && isDashboardStreaming && resumeCastAfterPortrait) {
-            enableStandbyStream(pausedByUser = true, isPortraitOp = true)
-        }
-        setOrientation(true)
-        emitLog("已进入竖屏高德操作子界面 (${customPortraitWidth}x${customPortraitHeight})")
     }
 
-    /**
-     * Exits the portrait sub-page, switches VirtualDisplay back to landscape, and automatically
-     * resumes dashboard casting if it was active before entering.
-     */
-    fun exitPortraitControl() {
-        if (!inPortraitSubPage) return
-        inPortraitSubPage = false
-        val shouldResumeCast = resumeCastAfterPortrait || mirrorMode == MirrorMode.CASTING
-        resumeCastAfterPortrait = false
-
-        setOrientation(false)
-        if (shouldResumeCast && connectionState == ConnectionState.CONNECTED) {
-            mirrorMode = MirrorMode.CASTING
-            userPausedCast = false
-            stopStandbyAnimation()
-            if (encoder == null) {
-                val (w, h) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, false)
-                reconfigureEncoderAndDisplay(w, h, currentFps, currentBitRate, keepDisplay = true)
-            }
-            requestImmediateKeyFrame()
-            emitLog("已退出竖屏子界面，切回横屏并自动恢复仪表投屏")
-        } else if (connectionState == ConnectionState.CONNECTED && isDashboardStreaming) {
-            // Keep standby animation running with standard standby wording
-            enableStandbyStream(pausedByUser = userPausedCast, isPortraitOp = false)
-        }
-        updateState(connectionState, mirrorMode)
+    fun toggleOrientation() {
+        setOrientation(!isPortraitMode)
     }
 
     fun setOrientation(portrait: Boolean) {
@@ -768,15 +730,25 @@ class CastingForegroundService : Service() {
         currentHeight = targetH
 
         val label = if (isPortraitMode) "竖屏" else "横屏"
-        if (!isPortraitMode && mirrorMode == MirrorMode.CASTING && !inPortraitSubPage) {
+        if (!isPortraitMode && mirrorMode == MirrorMode.CASTING) {
             stopStandbyAnimation()
         }
         if (displayManager.displayId > 0) {
             reconfigureEncoderAndDisplay(targetW, targetH, currentFps, currentBitRate, keepDisplay = true)
-            emitLog("已切换虚拟屏方向 -> $label (${targetW}x${targetH})")
+            val suffix = when {
+                connectionState == ConnectionState.CONNECTED && mirrorMode == MirrorMode.CASTING && isPortraitMode ->
+                    "（仪表自动切换屏保防花屏）"
+                connectionState == ConnectionState.CONNECTED && mirrorMode == MirrorMode.CASTING && !isPortraitMode ->
+                    "（已自动恢复仪表投屏）"
+                else -> ""
+            }
+            emitLog("已切换虚拟屏方向 -> $label (${targetW}x${targetH})$suffix")
         } else {
             emitLog("已预设虚拟屏方向 -> $label (${targetW}x${targetH})")
             displaySizeListener?.invoke(currentWidth, currentHeight, isPortraitMode)
+        }
+        if (connectionState == ConnectionState.CONNECTED) {
+            updateState(connectionState, mirrorMode)
         }
     }
 
@@ -832,7 +804,7 @@ class CastingForegroundService : Service() {
         val scalerInputSurface = scaler.inputSurface ?: return
 
         val oldEncoder = encoder
-        val standbyMode = mirrorMode == MirrorMode.STANDBY || inPortraitSubPage
+        val standbyMode = mirrorMode == MirrorMode.STANDBY || isPortraitMode
         val needEncoder = server != null && (!isPortraitMode || standbyMode)
         if (needEncoder) {
             val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
@@ -852,7 +824,7 @@ class CastingForegroundService : Service() {
                 scaler.setEncoderBottomBandBitmap(null)
             }
             val enc = H264SurfaceEncoder(encW, encH, fps, bitRate) { nal, ts, isKeyFrame ->
-                if (!isPortraitMode || mirrorMode == MirrorMode.STANDBY || inPortraitSubPage) {
+                if (!isPortraitMode || mirrorMode == MirrorMode.STANDBY || isPortraitMode) {
                     server?.enqueueH264Frame(nal, ts, isKeyFrame)
                 }
             }
@@ -863,8 +835,8 @@ class CastingForegroundService : Service() {
                     startStandbyAnimation(
                         encW = encW,
                         encH = encH,
-                        pausedByUser = userPausedCast || inPortraitSubPage,
-                        isPortraitOp = inPortraitSubPage
+                        pausedByUser = userPausedCast || (mirrorMode == MirrorMode.CASTING && isPortraitMode),
+                        isPortraitOp = isPortraitMode
                     )
                 } else {
                     stopStandbyAnimation()
@@ -965,7 +937,6 @@ class CastingForegroundService : Service() {
     fun disconnectDashboard(releaseDisplay: Boolean = false, blocking: Boolean = false) {
         keepConnectionAlive = false
         userPausedCast = false
-        resumeCastAfterPortrait = false
         isDashboardStreaming = false
         mirrorMode = MirrorMode.STANDBY
         stopStandbyAnimation()
@@ -1089,7 +1060,7 @@ class CastingForegroundService : Service() {
         )
 
         standbyAnimJob = serviceScope.launch(Dispatchers.Default) {
-            while (isActive && (mirrorMode == MirrorMode.STANDBY || inPortraitSubPage)) {
+            while (isActive && (mirrorMode == MirrorMode.STANDBY || isPortraitMode)) {
                 delay(STANDBY_ANIM_INTERVAL_MS)
                 val activeScaler = surfaceScaler ?: break
                 val bmp = StandbyBitmapRenderer.render(
@@ -1128,9 +1099,7 @@ class CastingForegroundService : Service() {
 
         if (encoder == null) {
             val enc = H264SurfaceEncoder(encW, encH, currentFps, currentBitRate) { nal, ts, isKeyFrame ->
-                if (!isPortraitMode || mirrorMode == MirrorMode.STANDBY || inPortraitSubPage) {
-                    server?.enqueueH264Frame(nal, ts, isKeyFrame)
-                }
+                server?.enqueueH264Frame(nal, ts, isKeyFrame)
             }
             enc.start()
             val encSurface = enc.inputSurface
@@ -1156,8 +1125,8 @@ class CastingForegroundService : Service() {
             "车机连接已断开 · 正在自动重连"
         conn == ConnectionState.CONNECTING ->
             "正在搜索并连接车机…"
-        conn == ConnectionState.CONNECTED && inPortraitSubPage ->
-            "已连接车机 · 手机竖屏选点中（仪表屏保）"
+        conn == ConnectionState.CONNECTED && isPortraitMode && mode == MirrorMode.CASTING ->
+            "已连接车机 · 竖屏选点中（仪表屏保）"
         conn == ConnectionState.CONNECTED && mode == MirrorMode.CASTING && isDashboardStreaming ->
             getString(R.string.notify_streaming)
         conn == ConnectionState.CONNECTED ->

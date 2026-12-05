@@ -1,16 +1,21 @@
-## Moto Hi v0.3.14
+## Moto Hi v0.3.15
 
 面向 **新大洲本田 / 五羊本田 TFT 彩屏仪表车型** 的轻量级 Android 无线投屏工具（已实车验证 **2025 款 NS125LA / 五羊本田 NWG150**，兼容 **NS150LA / NS150GX** 等同系采用亿连 CarbitLink 协议的车型）。
 
-### 本次版本更新亮点（v0.3.14）
+### 本次版本更新亮点（v0.3.15）
 
-- **Android 17 `VIRTUAL_DEVICE` CDM 关联修复与诊断完善**：
+- **车机连接与高德投屏彻底解耦，恢复主界面原地横/竖屏操作**：
+  - 移除独立竖屏子窗口，打开 App 默认即以完整竖屏启动高德地图（避免横屏冷启动触发 SizeCompat 偏移裁切），底部保持「开始投屏 + 横屏/竖屏」原地切换；切至竖屏操作时车机仪表自动切换动态屏保防花屏，切回横屏自动恢复导航投屏。
+  - 启动默认采用低功耗 BLE 感应车机并自动预连，左上角状态胶囊实时展示 `BLE 扫描中` / `BLE 预连中` / `正在连接` / `车机已连接` 等进度，并内嵌快捷「连接 / 重连」按钮方便手动连接车机。
+- **Apple HIG 视觉与布局全面精修**：
+  - 顶部栏精简为左右对称双 `40dp` 毛玻璃胶囊（左侧动态状态与连接操作融合胶囊，右侧「扫码 | 设置」分组工具胶囊），严格对齐地图卡片边缘。
+  - 统一采用 Apple HIG 语义配色、同心圆角（`26dp` 预览卡片、`56dp` 同心全胶囊操作栏）与单一主视觉焦点设计。
+
+### 历史版本更新亮点（v0.3.0 ~ v0.3.14）
+
+- **Android 17 `VIRTUAL_DEVICE` CDM 关联修复与诊断完善（v0.3.14）**：
   - 修复一加 ColorOS（Android 17）上仅靠文本解析 `cmd companiondevice list` 获取不到 `associationId` 导致跳过 `VIRTUAL_DEVICE` 的问题：优先通过 `ICompanionDeviceManager` Binder 直接读取有效 `AssociationInfo`，放宽 self-managed（`null` MAC）文本匹配，补全多 profile 关联尝试与失败详情日志。
   - 息屏诊断同步识别 Android 17 的 `isSleeping=true` 活动栈状态。
-- **主界面高德控制交互与待机画面优化**：
-  - 新增独立高德控制界面（`AmapControlActivity`）与主界面布局优化，同步优化待机渲染器与前台投屏服务状态流转。
-
-### 历史版本更新亮点（v0.3.0 ~ v0.3.13）
 
 - **Android 17 虚拟屏息屏黑屏修复（VirtualDevice 独立显示组）与 NWG150 熊猫底栏（v0.3.13）**：
   - 当系统在 Android 17+ 上将 `IDisplayManager.createVirtualDisplay` 强行拉回主屏 `DisplayGroup 0` 并清除 `FLAG_NEVER_BLANK` 时，自动通过 Shizuku 创建 `VirtualDevice`（配合 CDM 关联）托管虚拟屏，确保虚拟屏拥有独立 `DisplayGroup > 0` 与 `ALWAYS_UNLOCKED` 标志，息屏或锁屏后持续正常推流不黑屏。

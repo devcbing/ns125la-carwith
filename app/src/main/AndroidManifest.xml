@@ -82,12 +82,6 @@
             android:theme="@style/Theme.NS125LACarWith.QrScanner"
             android:windowSoftInputMode="stateAlwaysHidden" />
 
-        <activity
-            android:name=".ui.AmapControlActivity"
-            android:exported="false"
-            android:parentActivityName=".ui.MainActivity"
-            android:screenOrientation="portrait" />
-
         <service
             android:name=".service.CastingForegroundService"
             android:exported="false"

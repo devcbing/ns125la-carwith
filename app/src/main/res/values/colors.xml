@@ -7,25 +7,26 @@
     <color name="bg_terminal">#F7FAFD</color>
 
     <!-- Borders & Dividers -->
-    <color name="stroke_subtle">#E1EAF3</color>
-    <color name="stroke_accent">#BCE3F7</color>
+    <color name="stroke_subtle">#E5E5EA</color>
+    <color name="stroke_accent">#B8DCFF</color>
 
-    <!-- Brand & Accents -->
-    <color name="accent_cyan">#1CA3EC</color>
-    <color name="accent_cyan_dark">#0284C7</color>
-    <color name="accent_cyan_soft">#E6F5FE</color>
-    <color name="brand_red">#F05A5A</color>
-    <color name="brand_red_soft">#FEECEC</color>
-    <color name="status_green">#10B981</color>
-    <color name="status_green_soft">#E7F9F2</color>
-    <color name="status_amber">#F59E0B</color>
-    <color name="status_amber_soft">#FEF5E5</color>
+    <!-- Brand & Accents (Apple HIG System Palette) -->
+    <color name="accent_cyan">#007AFF</color>
+    <color name="accent_cyan_dark">#0062CC</color>
+    <color name="accent_cyan_soft">#1A007AFF</color>
+    <color name="brand_red">#FF3B30</color>
+    <color name="brand_red_soft">#1AFF3B30</color>
+    <color name="status_green">#34C759</color>
+    <color name="status_green_soft">#1A34C759</color>
+    <color name="status_amber">#FF9500</color>
+    <color name="status_amber_soft">#1AFF9500</color>
 
-    <!-- Typography -->
-    <color name="text_primary">#1E293B</color>
-    <color name="text_secondary">#64748B</color>
-    <color name="text_muted">#94A3B8</color>
+    <!-- Typography (Apple HIG Label Hierarchy) -->
+    <color name="text_primary">#1C1C1E</color>
+    <color name="text_secondary">#6E6E73</color>
+    <color name="text_muted">#8E8E93</color>
     <color name="text_terminal">#1E3A5F</color>
+    <color name="surface_pill_secondary">#101C1C1E</color>
 
     <color name="white">#FFFFFF</color>
     <color name="black">#000000</color>

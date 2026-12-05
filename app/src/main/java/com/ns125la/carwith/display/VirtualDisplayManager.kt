@@ -784,11 +784,18 @@ class VirtualDisplayManager(private val context: Context) {
     }
 
     private fun applyOrientationLockAsync(targetDisplayId: Int) {
+        setDisplayImePolicy(targetDisplayId, 1) // DISPLAY_IME_POLICY_FALLBACK_DISPLAY
         Thread {
-            runShizukuCmd(arrayOf("wm", "set-ignore-orientation-request", "-d", targetDisplayId.toString(), "true"))
-            runShizukuCmd(arrayOf("wm", "fixed-to-user-rotation", "-d", targetDisplayId.toString(), "enabled"))
-            runShizukuCmd(arrayOf("wm", "user-rotation", "-d", targetDisplayId.toString(), "lock", "0"))
-            setDisplayImePolicy(targetDisplayId, 1) // DISPLAY_IME_POLICY_FALLBACK_DISPLAY
+            val id = targetDisplayId.toString()
+            runShizukuCmd(
+                arrayOf(
+                    "sh",
+                    "-c",
+                    "wm set-ignore-orientation-request -d $id true; " +
+                        "wm fixed-to-user-rotation -d $id enabled; " +
+                        "wm user-rotation -d $id lock 0"
+                )
+            )
         }.start()
     }
 

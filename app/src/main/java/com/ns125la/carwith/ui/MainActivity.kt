@@ -106,9 +106,9 @@ class MainActivity : AppCompatActivity() {
             updatePlaceholderVisibility()
             svc.appendExternalLog("主界面已连接前台投屏服务")
 
-            // Auto-launch Amap in landscape mode on cold entry when Shizuku is ready
+            // Auto-launch Amap in portrait mode on cold entry (same as before)
             if (!svc.isVirtualDisplayActive && svc.isShizukuReady()) {
-                svc.setOrientation(false)
+                svc.setOrientation(true)
                 svc.launchAmapOnVirtualDisplay()
                 updatePlaceholderVisibility()
             }
@@ -134,9 +134,10 @@ class MainActivity : AppCompatActivity() {
                 showPortConflictDialog(port, msg)
             }
         }
-        svc.displaySizeListener = { w, h, _ ->
+        svc.displaySizeListener = { w, h, portrait ->
             runOnUiThread {
                 updatePreviewAspectRatio(w, h)
+                updateOrientationButton(portrait)
                 updatePlaceholderVisibility()
             }
         }
@@ -191,10 +192,8 @@ class MainActivity : AppCompatActivity() {
         if (svc != null) {
             attachServiceListeners(svc)
             svc.setPreviewSurface(previewSurface)
-            if (svc.inPortraitSubPage) {
-                svc.exitPortraitControl()
-            }
             updatePreviewAspectRatio(svc.currentWidth, svc.currentHeight, animate = false)
+            updateOrientationButton(svc.isPortraitMode)
             updatePlaceholderVisibility()
         }
         renderServiceState(svc)
@@ -202,12 +201,12 @@ class MainActivity : AppCompatActivity() {
             checkInitialShizukuAuthorization()
             return
         }
-        // If user just returned from Settings after granting Shizuku, auto-launch Amap in landscape
+        // If user just returned from Settings after granting Shizuku, launch Amap in portrait
         if (svc != null &&
             !svc.isVirtualDisplayActive &&
             svc.isShizukuReady()
         ) {
-            svc.setOrientation(false)
+            svc.setOrientation(true)
             svc.launchAmapOnVirtualDisplay()
         }
         svc?.startBleAutoPreConnect()
@@ -225,6 +224,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupClicks() {
         binding.layoutConnectionStatus.setOnClickListener {
+            handleConnectionStatusClick()
+        }
+        binding.btnConnectVehicle.setOnClickListener {
             handleConnectionStatusClick()
         }
 
@@ -259,11 +261,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnToggleOrientation.setOnClickListener {
-            val svc = castService
-            if (svc != null && !svc.isVirtualDisplayActive && svc.isShizukuReady()) {
-                svc.launchAmapOnVirtualDisplay()
-            }
-            startActivity(Intent(this, AmapControlActivity::class.java))
+            val svc = castService ?: return@setOnClickListener
+            svc.toggleOrientation()
+            updateOrientationButton(svc.isPortraitMode)
         }
     }
 
@@ -387,8 +387,8 @@ class MainActivity : AppCompatActivity() {
         val density = resources.displayMetrics.density
         val videoRatio = videoW.toFloat() / videoH.toFloat()
 
-        // Reserve space for the coupled action dock (54dp) + gap (12dp)
-        val dockAndGap = (66 * density).roundToInt()
+        // Reserve space for the coupled action dock (56dp) + gap (12dp)
+        val dockAndGap = (68 * density).roundToInt()
         val maxCardW = if (isPortrait) stageW else (stageW * 0.96f).roundToInt()
         val maxCardH = if (isPortrait) {
             (stageH - dockAndGap).coerceAtLeast(1)
@@ -495,18 +495,34 @@ class MainActivity : AppCompatActivity() {
         val connState = svc?.connectionState ?: CastingForegroundService.ConnectionState.DISCONNECTED
         val mirrorMode = svc?.mirrorMode ?: CastingForegroundService.MirrorMode.STANDBY
         val isAutoReconnecting = svc?.isAutoReconnecting == true
+        val isBleScanning = svc?.isBleScanning == true
+        val isBlePreConnecting = svc?.isBlePreConnecting == true
 
         val dotColorRes: Int
         val connLabel: String
         when (connState) {
             CastingForegroundService.ConnectionState.ERROR -> {
-                dotColorRes = R.color.brand_red
-                connLabel = "连接失败"
-                stopBreathingLight()
+                when {
+                    isBlePreConnecting -> {
+                        dotColorRes = R.color.accent_cyan
+                        connLabel = "BLE 预连中"
+                        startBreathingLight()
+                    }
+                    isBleScanning -> {
+                        dotColorRes = R.color.accent_cyan
+                        connLabel = "BLE 扫描中"
+                        startBreathingLight()
+                    }
+                    else -> {
+                        dotColorRes = R.color.brand_red
+                        connLabel = "连接失败"
+                        stopBreathingLight()
+                    }
+                }
             }
             CastingForegroundService.ConnectionState.CONNECTING -> {
                 dotColorRes = R.color.status_amber
-                connLabel = if (isAutoReconnecting) "正在重连…" else "正在连接…"
+                connLabel = if (isAutoReconnecting) "正在重连" else "正在连接"
                 startBreathingLight()
             }
             CastingForegroundService.ConnectionState.CONNECTED -> {
@@ -515,13 +531,28 @@ class MainActivity : AppCompatActivity() {
                 startBreathingLight()
             }
             CastingForegroundService.ConnectionState.DISCONNECTED -> {
-                dotColorRes = if (hasAllRequiredPermissions()) {
-                    R.color.status_amber
-                } else {
-                    R.color.brand_red
+                when {
+                    !hasAllRequiredPermissions() -> {
+                        dotColorRes = R.color.brand_red
+                        connLabel = "待授权"
+                        stopBreathingLight()
+                    }
+                    isBlePreConnecting -> {
+                        dotColorRes = R.color.accent_cyan
+                        connLabel = "BLE 预连中"
+                        startBreathingLight()
+                    }
+                    isBleScanning -> {
+                        dotColorRes = R.color.accent_cyan
+                        connLabel = "BLE 扫描中"
+                        startBreathingLight()
+                    }
+                    else -> {
+                        dotColorRes = R.color.status_amber
+                        connLabel = "车机未连接"
+                        stopBreathingLight()
+                    }
                 }
-                connLabel = if (hasAllRequiredPermissions()) "车机未连接" else "待授权"
-                stopBreathingLight()
             }
         }
 
@@ -529,6 +560,39 @@ class MainActivity : AppCompatActivity() {
         val dotColor = ContextCompat.getColor(this, dotColorRes)
         binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
         binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(dotColor)
+
+        when (connState) {
+            CastingForegroundService.ConnectionState.DISCONNECTED -> {
+                binding.btnConnectVehicle.visibility = View.VISIBLE
+                binding.btnConnectVehicle.text = "连接"
+                binding.layoutConnectionStatus.setPaddingRelative(
+                    (12 * resources.displayMetrics.density).roundToInt(),
+                    0,
+                    (5 * resources.displayMetrics.density).roundToInt(),
+                    0
+                )
+            }
+            CastingForegroundService.ConnectionState.ERROR -> {
+                binding.btnConnectVehicle.visibility = View.VISIBLE
+                binding.btnConnectVehicle.text = "重连"
+                binding.layoutConnectionStatus.setPaddingRelative(
+                    (12 * resources.displayMetrics.density).roundToInt(),
+                    0,
+                    (5 * resources.displayMetrics.density).roundToInt(),
+                    0
+                )
+            }
+            CastingForegroundService.ConnectionState.CONNECTING,
+            CastingForegroundService.ConnectionState.CONNECTED -> {
+                binding.btnConnectVehicle.visibility = View.GONE
+                binding.layoutConnectionStatus.setPaddingRelative(
+                    (12 * resources.displayMetrics.density).roundToInt(),
+                    0,
+                    (14 * resources.displayMetrics.density).roundToInt(),
+                    0
+                )
+            }
+        }
 
         val isCastingNav = mirrorMode == CastingForegroundService.MirrorMode.CASTING
         val white = ContextCompat.getColor(this, R.color.white)
@@ -557,7 +621,12 @@ class MainActivity : AppCompatActivity() {
         binding.ridingSceneBg.setRidingActive(
             connState == CastingForegroundService.ConnectionState.CONNECTED && isCastingNav
         )
+        updateOrientationButton(svc?.isPortraitMode ?: true)
         updatePlaceholderVisibility()
+    }
+
+    private fun updateOrientationButton(isPortrait: Boolean) {
+        binding.btnToggleOrientation.text = if (isPortrait) "横屏" else "竖屏"
     }
 
     private fun showPortConflictDialog(port: Int, message: String) {

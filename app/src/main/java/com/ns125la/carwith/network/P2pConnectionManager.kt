@@ -98,12 +98,12 @@ class P2pConnectionManager(
         var connectRequested = false
         var finished = false
 
-        fun finishSuccess(localAddr: InetAddress, gwIp: String) {
+        fun finishSuccess(localAddr: InetAddress, gwIp: String, network: Network?) {
             if (finished || attempt != p2pAttemptId) return
             finished = true
             cleanupP2pListeners()
             onLog("原生 Wi-Fi Direct 已连通: local=${localAddr.hostAddress}, gw=$gwIp")
-            onConnected(findWifiOrP2pNetwork(), localAddr, gwIp)
+            onConnected(network, localAddr, gwIp)
         }
 
         fun finishFailure(reason: String) {
@@ -115,11 +115,29 @@ class P2pConnectionManager(
             onFailed(reason)
         }
 
+        fun pollForOutboundNetwork(
+            localAddr: InetAddress,
+            gwIp: String,
+            dashboardIp: String,
+            retriesLeft: Int
+        ) {
+            if (finished || attempt != p2pAttemptId) return
+            val net = findOutboundNetwork(localAddr, dashboardIp)
+            if (net != null || retriesLeft <= 0) {
+                finishSuccess(localAddr, gwIp, net)
+                return
+            }
+            val r = Runnable { pollForOutboundNetwork(localAddr, gwIp, dashboardIp, retriesLeft - 1) }
+            p2pPollRunnable = r
+            mainHandler.postDelayed(r, 250L)
+        }
+
         fun pollForP2pInterface(retriesLeft: Int, fallbackGw: String) {
             if (finished || attempt != p2pAttemptId) return
             val localAddr = findLocalP2pAddress()
             if (localAddr != null) {
-                finishSuccess(localAddr, fallbackGw)
+                val dashboardIp = resolveDashboardIp(fallbackGw, localAddr, fallbackGw)
+                pollForOutboundNetwork(localAddr, fallbackGw, dashboardIp, retriesLeft = 8)
                 return
             }
             if (retriesLeft <= 0) {
@@ -501,16 +519,19 @@ class P2pConnectionManager(
     }
 
     /**
-     * Finds a non-cellular, non-VPN Network object (used for Network.bindSocket on Android 10+).
+     * Network whose link address is the P2P interface on the dashboard subnet.
+     * Returns null when that network is not registered yet, or when the only Wi-Fi
+     * is another network such as home STA. Callers must then skip bindSocket.
      */
-    fun findWifiOrP2pNetwork(): Network? {
+    fun findOutboundNetwork(localAddr: InetAddress, dashboardIp: String): Network? {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
         @Suppress("DEPRECATION")
         for (net in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(net) ?: continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            ) {
+            val addresses = cm.getLinkProperties(net)
+                ?.linkAddresses
+                ?.map { it.address }
+                .orEmpty()
+            if (interfaceOwnsP2pAddress(localAddr, dashboardIp, addresses)) {
                 return net
             }
         }
@@ -550,6 +571,26 @@ class P2pConnectionManager(
             val b1 = bytes[1].toInt() and 0xFF
             val b2 = bytes[2].toInt() and 0xFF
             return "$b0.$b1.$b2.1"
+        }
+
+        /**
+         * True when [networkAddresses] contains [localAddr], and that address is a real IPv4
+         * on the same /24 as [dashboardIp]. Home Wi-Fi (for example 192.168.1.21) does not match
+         * a dashboard at 192.168.49.1, so the 10930 socket is not pinned to it.
+         */
+        fun interfaceOwnsP2pAddress(
+            localAddr: InetAddress?,
+            dashboardIp: String,
+            networkAddresses: List<InetAddress>
+        ): Boolean {
+            if (localAddr !is Inet4Address || localAddr.isAnyLocalAddress || localAddr.isLoopbackAddress) {
+                return false
+            }
+            val localIp = localAddr.hostAddress ?: return false
+            if (!isSameSubnet24(localIp, dashboardIp)) return false
+            return networkAddresses.any { addr ->
+                addr is Inet4Address && addr.hostAddress == localIp
+            }
         }
 
         fun isSameSubnet24(ipA: String?, ipB: String?): Boolean {

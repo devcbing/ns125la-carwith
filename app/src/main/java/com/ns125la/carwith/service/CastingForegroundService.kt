@@ -387,8 +387,8 @@ class CastingForegroundService : Service() {
             preConnecting = false
             stateListener?.invoke(connectionState, mirrorMode)
             emitLog("预连：检测到已有 p2p 网卡 IP (${existingAddr.hostAddress})，直接建立协议通道")
-            val p2pNet = p2pManager.findWifiOrP2pNetwork()
             val targetIp = resolveTargetDashboardIp(dashboardIp, existingAddr, null)
+            val p2pNet = p2pManager.findOutboundNetwork(existingAddr, targetIp)
             startServerAndEncoder(existingAddr, targetIp, p2pNet, isPreConnect = true)
             return
         }
@@ -473,8 +473,8 @@ class CastingForegroundService : Service() {
 
         val existingAddr = p2pManager.findLocalP2pAddress()
         if (existingAddr != null) {
-            val p2pNet = p2pManager.findWifiOrP2pNetwork()
             val targetIp = resolveTargetDashboardIp(dashboardIp, existingAddr, null)
+            val p2pNet = p2pManager.findOutboundNetwork(existingAddr, targetIp)
             startServerAndEncoder(existingAddr, targetIp, p2pNet, isPreConnect = !autoStartCast)
             return
         }
@@ -506,7 +506,7 @@ class CastingForegroundService : Service() {
                 startServerAndEncoder(
                     InetAddress.getByName("0.0.0.0"),
                     dashboardIp,
-                    p2pManager.findWifiOrP2pNetwork(),
+                    null,
                     isPreConnect = !autoStartCast
                 )
             }
@@ -602,6 +602,14 @@ class CastingForegroundService : Service() {
         updateState(ConnectionState.ERROR, MirrorMode.STANDBY)
         errorListener?.invoke(message)
         startBleAutoPreConnect()
+    }
+
+    private fun outboundBindLog(localAddr: InetAddress, network: android.net.Network?): String {
+        return when {
+            network != null -> "10930 绑定仪表网络 ${localAddr.hostAddress}"
+            localAddr.isAnyLocalAddress -> "10930 无仪表网卡地址，不绑定网络"
+            else -> "10930 未找到持有 ${localAddr.hostAddress} 的网络，按路由发送"
+        }
     }
 
     private fun startServerAndEncoder(
@@ -705,6 +713,7 @@ class CastingForegroundService : Service() {
         builtServer = newServer
         server = newServer
         peerSeen.set(false)
+        emitLog(outboundBindLog(localAddr, p2pNet))
         val started = newServer.start(localAddr, dashboardIp, p2pNet)
         if (!started) {
             if (server === newServer) server = null
@@ -1358,7 +1367,8 @@ class CastingForegroundService : Service() {
         val linked = when {
             existing != null -> {
                 val targetIp = resolveTargetDashboardIp(dashboardIp, existing, null)
-                startServerAndEncoder(existing, targetIp, p2pManager.findWifiOrP2pNetwork(), isPreConnect = mirrorMode == MirrorMode.STANDBY)
+                val p2pNet = p2pManager.findOutboundNetwork(existing, targetIp)
+                startServerAndEncoder(existing, targetIp, p2pNet, isPreConnect = mirrorMode == MirrorMode.STANDBY)
                 server != null
             }
             appPrefs.preferWifiP2p && p2pManager.hasP2pPermission() -> {

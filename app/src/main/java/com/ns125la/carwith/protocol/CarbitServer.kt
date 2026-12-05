@@ -211,7 +211,7 @@ class CarbitServer(
                 req.writeTo(sock.getOutputStream())
                 val rly = CmdBaseHead.readFrom(sock.getInputStream())
                 val rlyStr = String(rly.payload, StandardCharsets.UTF_8)
-                onLog("10930 handshake OK: $rlyStr")
+                onLog("10930 handshake OK from ${sock.localAddress?.hostAddress}: $rlyStr")
                 onPeerConnected()
                 sock.close()
                 return

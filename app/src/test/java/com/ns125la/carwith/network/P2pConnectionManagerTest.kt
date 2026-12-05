@@ -28,6 +28,28 @@ class P2pConnectionManagerTest {
     }
 
     @Test
+    fun interfaceOwnsP2pAddress_matchesDashboardInterfaceNotHomeWifi() {
+        val p2p = InetAddress.getByName("192.168.49.2")
+        val home = InetAddress.getByName("192.168.1.21")
+        assertTrue(
+            P2pConnectionManager.interfaceOwnsP2pAddress(p2p, "192.168.49.1", listOf(p2p))
+        )
+        assertFalse(
+            P2pConnectionManager.interfaceOwnsP2pAddress(p2p, "192.168.49.1", listOf(home))
+        )
+        assertFalse(
+            P2pConnectionManager.interfaceOwnsP2pAddress(p2p, "192.168.13.1", listOf(p2p))
+        )
+        assertFalse(
+            P2pConnectionManager.interfaceOwnsP2pAddress(
+                InetAddress.getByName("0.0.0.0"),
+                "192.168.49.1",
+                listOf(p2p)
+            )
+        )
+    }
+
+    @Test
     fun isSameSubnet24_checksFirstThreeOctets() {
         assertTrue(P2pConnectionManager.isSameSubnet24("192.168.49.3", "192.168.49.1"))
         assertFalse(P2pConnectionManager.isSameSubnet24("192.168.49.3", "192.168.13.1"))

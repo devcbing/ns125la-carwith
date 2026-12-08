@@ -8,15 +8,21 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.Gravity
 import android.view.View
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -25,8 +31,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
+import com.ns125la.carwith.config.NavApp
 import com.ns125la.carwith.databinding.ActivitySettingsBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
+import com.ns125la.carwith.encoder.LatencyClockBitmapRenderer
 import com.ns125la.carwith.net.PortalApiClient
 import com.ns125la.carwith.service.CastingForegroundService
 import com.ns125la.carwith.service.DashboardNotificationListener
@@ -140,10 +148,58 @@ class SettingsActivity : AppCompatActivity() {
         }
         binding.swPushWechat.isChecked = prefs.pushWechatNotify
         binding.swPushCall.isChecked = prefs.pushCallNotify
+        updateNavAppUi()
+    }
+
+    private fun updateNavAppUi() {
+        val installed = NavApp.installedApps(this)
+        if (installed.isEmpty()) {
+            binding.tvNavAppValue.text = "未安装支持地图"
+            binding.tvNavAppValue.setTextColor(ContextCompat.getColor(this, R.color.status_amber))
+        } else {
+            val active = NavApp.resolveActive(this, prefs.navAppPackage)
+            binding.tvNavAppValue.text = active.displayName
+            binding.tvNavAppValue.setTextColor(ContextCompat.getColor(this, R.color.accent_cyan))
+        }
+    }
+
+    private fun showNavAppPickerDialog() {
+        val allApps = NavApp.PRIORITY_ORDER
+        val installedSet = NavApp.installedApps(this).toSet()
+        val active = NavApp.resolveActive(this, prefs.navAppPackage)
+        val labels = allApps.map { app ->
+            val tag = if (app in installedSet) "已安装" else "未安装"
+            "${app.displayName}（$tag）"
+        }.toTypedArray()
+        val checkedIdx = allApps.indexOf(active).coerceAtLeast(0)
+
+        AlertDialog.Builder(this)
+            .setTitle("选择导航地图")
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val chosen = allApps[which]
+                if (chosen !in installedSet) {
+                    Toast.makeText(this, "手机尚未安装${chosen.displayName}", Toast.LENGTH_SHORT).show()
+                    return@setSingleChoiceItems
+                }
+                if (castService != null) {
+                    castService?.setNavApp(chosen)
+                } else {
+                    prefs.navAppPackage = chosen.packageName
+                }
+                updateNavAppUi()
+                Toast.makeText(this, "已切换导航地图为：${chosen.displayName}", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun setupClicks() {
         binding.btnBack.setOnClickListener { finish() }
+
+        binding.cardNavApp.setOnClickListener {
+            showNavAppPickerDialog()
+        }
 
         binding.btnPermShizuku.setOnClickListener {
             if (displayHelper.isShizukuReady()) {
@@ -187,11 +243,16 @@ class SettingsActivity : AppCompatActivity() {
         binding.btnResetDisplay.setOnClickListener {
             castService?.resetVirtualDisplay()
             castService?.launchAmapOnVirtualDisplay()
-            Toast.makeText(this, "已重置虚拟屏并重新启动高德", Toast.LENGTH_SHORT).show()
+            val navName = NavApp.resolveActive(this, prefs.navAppPackage).displayName
+            Toast.makeText(this, "已重置虚拟屏并重新启动$navName", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnScreenOffDiag.setOnClickListener {
             startScreenOffDiagnostic()
+        }
+
+        binding.btnLatencyTest.setOnClickListener {
+            startLatencyTestDialog()
         }
 
         binding.btnProbeDashboard.setOnClickListener {
@@ -614,7 +675,102 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    private var latencyDialog: AlertDialog? = null
+    private var latencyTickHandler: Handler? = null
+    private var latencyTickRunnable: Runnable? = null
+
+    private fun startLatencyTestDialog() {
+        val svc = castService
+        if (svc == null) {
+            Toast.makeText(this, "投屏服务尚未就绪，请稍后重试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (svc.connectionState == CastingForegroundService.ConnectionState.DISCONNECTED &&
+            !prefs.hasVehicleConfig
+        ) {
+            Toast.makeText(this, "尚未绑定车机，请先在首页扫码连接仪表", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        svc.startLatencyTest()
+
+        val dp = resources.displayMetrics.density
+        val pad = (20 * dp).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(pad, pad, pad, (12 * dp).toInt())
+            setBackgroundColor(Color.BLACK)
+        }
+
+        val tvStatus = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#38BDF8"))
+            gravity = Gravity.CENTER
+        }
+        val tvClock = TextView(this).apply {
+            textSize = 36f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, (14 * dp).toInt(), 0, (14 * dp).toInt())
+            text = LatencyClockBitmapRenderer.formatTimestamp()
+        }
+        val tvHint = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+            text = "将手机屏幕与摩托车仪表同框拍照\n手机时间减去仪表时间即为实际端到端延迟\n（每 5 秒自动记录流控与延迟日志，方便上报分析）"
+        }
+
+        container.addView(tvStatus)
+        container.addView(tvClock)
+        container.addView(tvHint)
+
+        val handler = Handler(Looper.getMainLooper())
+        val tick = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed) return
+                tvClock.text = LatencyClockBitmapRenderer.formatTimestamp()
+                val curSvc = castService
+                tvStatus.text = when {
+                    curSvc == null -> "服务未连接"
+                    curSvc.isDashboardStreaming -> "● 正在向仪表实时投送毫秒时钟"
+                    curSvc.connectionState == CastingForegroundService.ConnectionState.CONNECTED ->
+                        "● 已连接车机，等待仪表进入投屏画面…"
+                    curSvc.connectionState == CastingForegroundService.ConnectionState.CONNECTING ->
+                        "● 正在自动连接车机…"
+                    else -> "● 未连接车机，请先打开仪表投屏页"
+                }
+                handler.postDelayed(this, 16L)
+            }
+        }
+        latencyTickHandler = handler
+        latencyTickRunnable = tick
+        handler.post(tick)
+
+        latencyDialog?.dismiss()
+        latencyDialog = AlertDialog.Builder(this)
+            .setTitle("投屏延迟测试（手机本机时钟）")
+            .setView(container)
+            .setCancelable(true)
+            .setPositiveButton("停止测试") { d, _ -> d.dismiss() }
+            .setOnDismissListener {
+                stopLatencyTestUi()
+            }
+            .show()
+    }
+
+    private fun stopLatencyTestUi() {
+        latencyTickRunnable?.let { latencyTickHandler?.removeCallbacks(it) }
+        latencyTickRunnable = null
+        latencyTickHandler = null
+        latencyDialog = null
+        castService?.stopLatencyTest()
+    }
+
     override fun onDestroy() {
+        stopLatencyTestUi()
         runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
         castService?.removeLogListener(logListener)
         runCatching { unbindService(serviceConn) }

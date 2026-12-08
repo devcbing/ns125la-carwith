@@ -24,6 +24,7 @@ object RvProtocol {
     const val REQ_RV_DATA_NEXT: Short = 0x0072
 
     const val ENCODER_JPEG = 1
+    const val ENCODER_H264 = 2
     const val ENCODER_FFMPEG = 2
     const val ENCODER_MEDIACODEC = 3
 

@@ -61,6 +61,7 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     private var overlayAspect = 112f / 640f
     private var standbyTexId = 0
     private var standbyActive = false
+    private var mirrorStandbyToPreview = false
     private var bottomBandTexId = 0
     private var hasBottomBandTex = false
     private val overlayVertexBuffer: FloatBuffer = createFloatBuffer(FloatArray(8))
@@ -248,7 +249,7 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
      * before the user taps "Start Cast"), while keeping the local phone preview displaying the
      * live VirtualDisplay untouched. Pass null to immediately resume streaming the VirtualDisplay.
      */
-    fun setEncoderStandbyBitmap(bitmap: Bitmap?) {
+    fun setEncoderStandbyBitmap(bitmap: Bitmap?, mirrorToPreview: Boolean = false) {
         if (released.get()) {
             bitmap?.recycle()
             return
@@ -270,8 +271,17 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
                     standbyActive = true
+                    mirrorStandbyToPreview = mirrorToPreview
                 } else {
                     standbyActive = false
+                    mirrorStandbyToPreview = false
+                }
+                if (mirrorStandbyToPreview && previewEglSurface != EGL14.EGL_NO_SURFACE && standbyTexId != 0) {
+                    if (!drawStandbyToSurface(previewEglSurface, presentationTimeNs = -1L)) {
+                        destroySurface(previewEglSurface)
+                        previewEglSurface = EGL14.EGL_NO_SURFACE
+                    }
+                    makePbufferCurrent()
                 }
                 if (encoderEglSurface != EGL14.EGL_NO_SURFACE && (standbyActive || hasFrame)) {
                     val nowNs = System.nanoTime()
@@ -533,7 +543,7 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         }
 
         val ts = st.timestamp
-        if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+        if (!mirrorStandbyToPreview && previewEglSurface != EGL14.EGL_NO_SURFACE) {
             if (!drawToSurface(previewEglSurface, presentationTimeNs = -1L)) {
                 destroySurface(previewEglSurface)
                 previewEglSurface = EGL14.EGL_NO_SURFACE

@@ -20,6 +20,7 @@ class H264SurfaceEncoder(
     private val height: Int,
     private val fps: Int = 30,
     private val bitRate: Int = 3_000_000,
+    private val onLog: (String) -> Unit = {},
     private val onEncodedFrame: (data: ByteArray, timestampMs: Long, isKeyFrame: Boolean) -> Unit
 ) {
     private var codec: MediaCodec? = null
@@ -34,17 +35,41 @@ class H264SurfaceEncoder(
         if (running.getAndSet(true)) return
 
         val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val primaryFormat = buildFormat(includeAdvanced = true)
-        try {
-            enc.configure(primaryFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Primary MediaCodec format rejected, falling back to basic format", t)
-            enc.reset()
-            enc.configure(buildFormat(includeAdvanced = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val codecName = runCatching { enc.name }.getOrDefault("unknown")
+        val tiers = listOf(
+            "full_cbr_ll_lat1" to buildFormat(profile = true, cbr = true, lowLatency = true, latencyFrames = 1, vendorQti = true),
+            "full_cbr_ll" to buildFormat(profile = true, cbr = true, lowLatency = true, latencyFrames = 0, vendorQti = true),
+            "baseline_ll" to buildFormat(profile = true, cbr = false, lowLatency = true, latencyFrames = 0, vendorQti = false),
+            "baseline_only" to buildFormat(profile = true, cbr = false, lowLatency = false, latencyFrames = 0, vendorQti = false),
+            "basic" to buildFormat(profile = false, cbr = false, lowLatency = false, latencyFrames = 0, vendorQti = false)
+        )
+        var configuredTier = "none"
+        var lastError: Throwable? = null
+        for ((tierName, fmt) in tiers) {
+            try {
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                configuredTier = tierName
+                lastError = null
+                break
+            } catch (t: Throwable) {
+                lastError = t
+                Log.w(TAG, "MediaCodec tier=$tierName rejected on $codecName: ${t.message}")
+                runCatching { enc.reset() }
+            }
         }
+        if (lastError != null) {
+            running.set(false)
+            runCatching { enc.release() }
+            throw lastError
+        }
+
         inputSurface = enc.createInputSurface()
         enc.start()
         codec = enc
+        onLog(
+            "H264编码器就绪: codec=$codecName tier=$configuredTier " +
+                "${width}x${height}@${fps}fps br=${bitRate / 1000}kbps iFrame=1s repeatFrame=off"
+        )
 
         workerThread = Thread(::drainLoop, "H264EncoderDrain").apply {
             priority = Thread.MAX_PRIORITY
@@ -52,7 +77,13 @@ class H264SurfaceEncoder(
         }
     }
 
-    private fun buildFormat(includeAdvanced: Boolean): MediaFormat {
+    private fun buildFormat(
+        profile: Boolean,
+        cbr: Boolean,
+        lowLatency: Boolean,
+        latencyFrames: Int,
+        vendorQti: Boolean
+    ): MediaFormat {
         return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
@@ -61,18 +92,29 @@ class H264SurfaceEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_AFTER_US)
-            if (includeAdvanced) {
+            if (profile) {
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                 setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+            }
+            if (lowLatency) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
+            if (latencyFrames > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_LATENCY, latencyFrames)
+            }
+            if (cbr) {
                 setInteger(
                     MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                 )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                }
+            }
+            if (vendorQti) {
                 setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
             }
         }
@@ -115,6 +157,7 @@ class H264SurfaceEncoder(
                     val tsMs = SystemClock.elapsedRealtime()
                     if (isConfig) {
                         csd0 = data
+                        onLog("H264编码器输出 CSD (SPS/PPS): ${data.size}B")
                     } else if (isKeyFrame && csd0 != null) {
                         onEncodedFrame(csd0!! + data, tsMs, true)
                     } else {
@@ -122,6 +165,8 @@ class H264SurfaceEncoder(
                     }
                 }
                 enc.releaseOutputBuffer(outIdx, false)
+            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                runCatching { onLog("H264输出格式: ${enc.outputFormat}") }
             }
         }
     }
@@ -139,6 +184,5 @@ class H264SurfaceEncoder(
 
     companion object {
         private const val TAG = "H264SurfaceEncoder"
-        private const val REPEAT_PREVIOUS_FRAME_AFTER_US = 100_000L
     }
 }

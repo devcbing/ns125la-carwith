@@ -37,7 +37,7 @@ class ProtocolUnitTest {
     @Test
     fun rlyConfigCapture_encodesExpectedLittleEndianBytes() {
         val rly = RvProtocol.RlyConfigCapture(
-            encoder = RvProtocol.ENCODER_MEDIACODEC,
+            encoder = RvProtocol.ENCODER_H264,
             captureWidth = 800,
             captureHeight = 480,
             supportExtendProtocol = 0
@@ -45,7 +45,7 @@ class ProtocolUnitTest {
         assertEquals(8, rly.size)
         assertArrayEquals(
             byteArrayOf(
-                0x03, 0x00, 0x00, 0x00, // encoder = 3
+                0x02, 0x00, 0x00, 0x00, // encoder = 2 (OEM H.264)
                 0x20, 0x03,             // width = 800
                 0xE0.toByte(), 0x01     // height = 480
             ),

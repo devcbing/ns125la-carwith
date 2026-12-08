@@ -1161,31 +1161,56 @@ class VirtualDisplayManager(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var lastLaunchedPackage: String? = null
+
     /**
-     * Launches Amap (com.autonavi.minimap) onto the VirtualDisplay.
+     * Launches a navigation app (e.g. Amap / Baidu / Tencent) onto the VirtualDisplay.
      */
-    fun launchAppOnVirtualDisplay(packageName: String = "com.autonavi.minimap"): Boolean {
+    fun launchAppOnVirtualDisplay(
+        packageName: String = "com.autonavi.minimap",
+        fallbackActivity: String? = "com.autonavi.map.activity.SplashActivity"
+    ): Boolean {
         val targetDisplayId = displayId
         if (targetDisplayId <= 0) return false
+        lastLaunchedPackage = packageName
 
         val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
-            ?: Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-                setClassName(packageName, "com.autonavi.map.activity.SplashActivity")
+            ?: if (!fallbackActivity.isNullOrBlank()) {
+                Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                    setClassName(packageName, fallbackActivity)
+                }
+            } else {
+                null
             }
-        launchIntent.addFlags(
+        launchIntent?.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
         )
 
         if (isShizukuReady()) {
-            val comp = launchIntent.component?.flattenToShortString()
-                ?: "$packageName/com.autonavi.map.activity.SplashActivity"
-            if (launchViaShizukuShell(comp, targetDisplayId)) return true
+            val comp = launchIntent?.component?.flattenToShortString()
+                ?: fallbackActivity?.let { "$packageName/$it" }
+            if (comp != null && launchViaShizukuShell(comp, targetDisplayId)) return true
+            if (runShizukuCmd(
+                    arrayOf(
+                        "am", "start",
+                        "--display", targetDisplayId.toString(),
+                        "--activity-exclude-from-recents",
+                        "--activity-single-top",
+                        "-a", "android.intent.action.MAIN",
+                        "-c", "android.intent.category.LAUNCHER",
+                        packageName
+                    )
+                )
+            ) {
+                return true
+            }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (launchIntent != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val options = ActivityOptions.makeBasic().apply {
                 setLaunchDisplayId(targetDisplayId)
             }
@@ -1227,9 +1252,10 @@ class VirtualDisplayManager(private val context: Context) {
 
         val cleanup: () -> Unit = {
             if (id > 0 && isShizukuReady()) {
-                // Stop Amap before releasing the VirtualDisplay so Android does not
+                // Stop active navigation app before releasing the VirtualDisplay so Android does not
                 // reparent its task back onto the phone's main display.
-                runShizukuCmd(arrayOf("am", "force-stop", "com.autonavi.minimap"))
+                val pkgToStop = lastLaunchedPackage ?: "com.autonavi.minimap"
+                runShizukuCmd(arrayOf("am", "force-stop", pkgToStop))
             }
             if (idm != null && cb != null) {
                 runCatching {

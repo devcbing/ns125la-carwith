@@ -18,11 +18,13 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
+import com.ns125la.carwith.config.NavApp
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.encoder.BannerBitmapRenderer
 import com.ns125la.carwith.encoder.BottomBandBitmapRenderer
 import com.ns125la.carwith.encoder.GlSurfaceScaler
 import com.ns125la.carwith.encoder.H264SurfaceEncoder
+import com.ns125la.carwith.encoder.LatencyClockBitmapRenderer
 import com.ns125la.carwith.encoder.StandbyBitmapRenderer
 import com.ns125la.carwith.network.DashboardBleManager
 import com.ns125la.carwith.network.P2pConnectionManager
@@ -80,6 +82,11 @@ class CastingForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var virtualDisplayKeepAliveJob: Job? = null
     private var standbyAnimJob: Job? = null
+    private var latencyTestJob: Job? = null
+
+    @Volatile
+    var isLatencyTestActive: Boolean = false
+        private set
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
@@ -658,7 +665,9 @@ class CastingForegroundService : Service() {
                     isDashboardStreaming = streaming
                     if (streaming) {
                         acquireWakeLock()
-                        if (mirrorMode == MirrorMode.STANDBY || isPortraitMode) {
+                        if (isLatencyTestActive) {
+                            startLatencyTestStream()
+                        } else if (mirrorMode == MirrorMode.STANDBY || isPortraitMode) {
                             enableStandbyStream(
                                 pausedByUser = userPausedCast || (mirrorMode == MirrorMode.CASTING && isPortraitMode),
                                 isPortraitOp = isPortraitMode
@@ -676,6 +685,8 @@ class CastingForegroundService : Service() {
                         updateState(ConnectionState.CONNECTED, mirrorMode)
                     } else if (server != null) {
                         stopStandbyAnimation()
+                        latencyTestJob?.cancel()
+                        latencyTestJob = null
                         updateState(ConnectionState.CONNECTED, mirrorMode)
                     }
                 }
@@ -845,7 +856,9 @@ class CastingForegroundService : Service() {
             it.setPreviewSurface(previewSurface)
             it.encoderBackpressureCheck = {
                 val s = server
-                s != null && s.isStreaming && s.pendingFrameCount() >= ENCODER_BACKPRESSURE_THRESHOLD
+                val blocked = s != null && s.isStreaming && s.pendingFrameCount() >= ENCODER_BACKPRESSURE_THRESHOLD
+                if (blocked) s?.recordBackpressureSkip()
+                blocked
             }
         }
         scaler.updateInputSize(width, height)
@@ -854,11 +867,11 @@ class CastingForegroundService : Service() {
 
         val oldEncoder = encoder
         val standbyMode = mirrorMode == MirrorMode.STANDBY || isPortraitMode
-        val needEncoder = server != null && (!isPortraitMode || standbyMode)
+        val needEncoder = server != null && (!isPortraitMode || standbyMode || isLatencyTestActive)
         if (needEncoder) {
             val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
             val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
-            val bottomInset = if (standbyMode) 0 else resolveDashboardBottomInsetPx(encH)
+            val bottomInset = if (standbyMode || isLatencyTestActive) 0 else resolveDashboardBottomInsetPx(encH)
             scaler.setEncoderBottomInsetPx(bottomInset)
             if (bottomInset > 0) {
                 scaler.setEncoderBottomBandBitmap(
@@ -872,27 +885,35 @@ class CastingForegroundService : Service() {
             } else {
                 scaler.setEncoderBottomBandBitmap(null)
             }
-            val enc = H264SurfaceEncoder(encW, encH, fps, bitRate) { nal, ts, isKeyFrame ->
-                if (!isPortraitMode || mirrorMode == MirrorMode.STANDBY || isPortraitMode) {
+            val enc = H264SurfaceEncoder(encW, encH, fps, bitRate, onLog = ::emitLog) { nal, ts, isKeyFrame ->
+                if (!isPortraitMode || mirrorMode == MirrorMode.STANDBY || isPortraitMode || isLatencyTestActive) {
                     server?.enqueueH264Frame(nal, ts, isKeyFrame)
                 }
             }
             enc.start()
             val encSurface = enc.inputSurface
             if (encSurface != null) {
-                if (standbyMode) {
-                    startStandbyAnimation(
-                        encW = encW,
-                        encH = encH,
-                        pausedByUser = userPausedCast || (mirrorMode == MirrorMode.CASTING && isPortraitMode),
-                        isPortraitOp = isPortraitMode
-                    )
-                } else {
+                if (isLatencyTestActive) {
                     stopStandbyAnimation()
+                    scaler.setEncoderSurface(encSurface)
+                    encoder = enc
+                    server?.prepareForKeyFrame()
+                    startLatencyTestStream()
+                } else {
+                    if (standbyMode) {
+                        startStandbyAnimation(
+                            encW = encW,
+                            encH = encH,
+                            pausedByUser = userPausedCast || (mirrorMode == MirrorMode.CASTING && isPortraitMode),
+                            isPortraitOp = isPortraitMode
+                        )
+                    } else {
+                        stopStandbyAnimation()
+                    }
+                    scaler.setEncoderSurface(encSurface)
+                    encoder = enc
+                    server?.prepareForKeyFrame()
                 }
-                scaler.setEncoderSurface(encSurface)
-                encoder = enc
-                server?.prepareForKeyFrame()
             } else {
                 enc.stop()
                 scaler.setEncoderSurface(null)
@@ -937,13 +958,29 @@ class CastingForegroundService : Service() {
         Thread { displayManager.injectBackKey() }.start()
     }
 
+    fun getActiveNavApp(): NavApp = NavApp.resolveActive(this, appPrefs.navAppPackage)
+
+    fun setNavApp(app: NavApp) {
+        val prev = getActiveNavApp()
+        appPrefs.navAppPackage = app.packageName
+        emitLog("已切换默认导航地图: ${prev.displayName} -> ${app.displayName} (${app.packageName})")
+        if (displayManager.displayId > 0) {
+            val ok = displayManager.launchAppOnVirtualDisplay(app.packageName, app.fallbackActivity)
+            emitLog(if (ok) "已在虚拟屏切换至${app.displayName}" else "切换启动${app.displayName}失败")
+        }
+    }
+
     fun launchAmapOnVirtualDisplay(): Boolean {
+        val app = getActiveNavApp()
         if (displayManager.displayId <= 0) {
             val (targetW, targetH) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, isPortraitMode)
             reconfigureEncoderAndDisplay(targetW, targetH, currentFps, currentBitRate, keepDisplay = false)
         }
-        val ok = displayManager.launchAppOnVirtualDisplay("com.autonavi.minimap")
-        emitLog(if (ok) "已在虚拟屏启动高德地图" else "启动高德失败（请确认已安装高德并授权 Shizuku）")
+        val ok = displayManager.launchAppOnVirtualDisplay(app.packageName, app.fallbackActivity)
+        emitLog(
+            if (ok) "已在虚拟屏启动${app.displayName}"
+            else "启动${app.displayName}失败（请确认已安装${app.displayName}并授权 Shizuku）"
+        )
         return ok
     }
 
@@ -960,9 +997,10 @@ class CastingForegroundService : Service() {
         }
         val needInit = displayManager.displayId <= 0
         if (needInit) {
+            val app = getActiveNavApp()
             val (targetW, targetH) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, isPortraitMode)
             reconfigureEncoderAndDisplay(targetW, targetH, currentFps, currentBitRate, keepDisplay = false)
-            displayManager.launchAppOnVirtualDisplay("com.autonavi.minimap")
+            displayManager.launchAppOnVirtualDisplay(app.packageName, app.fallbackActivity)
         }
         acquireWakeLock()
         emitLog("开始执行息屏投屏诊断（将自动息屏 4 秒后唤醒）...")
@@ -1148,6 +1186,115 @@ class CastingForegroundService : Service() {
         surfaceScaler?.setEncoderStandbyBitmap(null)
     }
 
+    fun startLatencyTest(): Boolean {
+        isLatencyTestActive = true
+        emitLog(
+            "启动延迟测试（毫秒时钟投屏）: conn=$connectionState streaming=$isDashboardStreaming " +
+                "fps=$currentFps br=${currentBitRate / 1000}kbps"
+        )
+        if (connectionState == ConnectionState.DISCONNECTED || connectionState == ConnectionState.ERROR) {
+            if (appPrefs.hasVehicleConfig) {
+                connectDashboard(
+                    dashboardIp = appPrefs.dashboardIp,
+                    ssid = appPrefs.ssid,
+                    passphrase = appPrefs.passphrase,
+                    autoStartCast = true
+                )
+            }
+        }
+        startLatencyTestStream()
+        return true
+    }
+
+    fun stopLatencyTest() {
+        if (!isLatencyTestActive && latencyTestJob == null) return
+        isLatencyTestActive = false
+        latencyTestJob?.cancel()
+        latencyTestJob = null
+        surfaceScaler?.setEncoderStandbyBitmap(null)
+        emitLog("已停止延迟测试，恢复正常投屏画面")
+        if (connectionState == ConnectionState.CONNECTED && isDashboardStreaming) {
+            if (mirrorMode == MirrorMode.STANDBY || isPortraitMode) {
+                enableStandbyStream(
+                    pausedByUser = userPausedCast || (mirrorMode == MirrorMode.CASTING && isPortraitMode),
+                    isPortraitOp = isPortraitMode
+                )
+            } else {
+                requestImmediateKeyFrame()
+            }
+        }
+    }
+
+    private fun startLatencyTestStream() {
+        stopStandbyAnimation()
+        latencyTestJob?.cancel()
+        val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
+        val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
+        val scaler = surfaceScaler ?: GlSurfaceScaler(currentWidth, currentHeight).also {
+            surfaceScaler = it
+            it.setPreviewSurface(previewSurface)
+            it.encoderBackpressureCheck = {
+                val s = server
+                val blocked = s != null && s.isStreaming && s.pendingFrameCount() >= ENCODER_BACKPRESSURE_THRESHOLD
+                if (blocked) s?.recordBackpressureSkip()
+                blocked
+            }
+        }
+        scaler.setTargetEncoderFps(currentFps)
+        scaler.setEncoderBottomInsetPx(0)
+        scaler.setEncoderBottomBandBitmap(null)
+
+        if (encoder == null && server != null) {
+            val enc = H264SurfaceEncoder(encW, encH, currentFps, currentBitRate, onLog = ::emitLog) { nal, ts, isKeyFrame ->
+                server?.enqueueH264Frame(nal, ts, isKeyFrame)
+            }
+            enc.start()
+            val encSurface = enc.inputSurface
+            if (encSurface != null) {
+                scaler.setEncoderSurface(encSurface)
+                encoder = enc
+                server?.prepareForKeyFrame()
+            } else {
+                enc.stop()
+                scaler.setEncoderSurface(null)
+                encoder = null
+            }
+        } else if (server != null) {
+            server?.prepareForKeyFrame()
+        }
+
+        requestImmediateKeyFrame()
+        latencyTestJob = serviceScope.launch(Dispatchers.Default) {
+            var seq = 0L
+            while (isActive && isLatencyTestActive) {
+                val activeScaler = surfaceScaler ?: break
+                val s = server
+                val q = s?.pendingFrameCount() ?: 0
+                if (s != null && s.isStreaming && q >= ENCODER_BACKPRESSURE_THRESHOLD) {
+                    s.recordBackpressureSkip()
+                    delay(8L)
+                    continue
+                }
+                val fps = currentFps.coerceIn(15, 30)
+                val intervalMs = (1000L / fps).coerceAtLeast(16L)
+                val frameStartMs = SystemClock.elapsedRealtime()
+                seq++
+                val bmp = LatencyClockBitmapRenderer.render(
+                    width = encW,
+                    height = encH,
+                    nowMs = System.currentTimeMillis(),
+                    frameSeq = seq,
+                    targetFps = fps,
+                    pendingQueue = q
+                )
+                activeScaler.setEncoderStandbyBitmap(bmp, mirrorToPreview = true)
+                val renderCostMs = SystemClock.elapsedRealtime() - frameStartMs
+                val sleepMs = (intervalMs - renderCostMs).coerceAtLeast(4L)
+                delay(sleepMs)
+            }
+        }
+    }
+
     private fun enableStandbyStream(pausedByUser: Boolean = false, isPortraitOp: Boolean = false) {
         val encW = maxOf(baseLandscapeWidth, baseLandscapeHeight)
         val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
@@ -1156,7 +1303,9 @@ class CastingForegroundService : Service() {
             it.setPreviewSurface(previewSurface)
             it.encoderBackpressureCheck = {
                 val s = server
-                s != null && s.isStreaming && s.pendingFrameCount() >= ENCODER_BACKPRESSURE_THRESHOLD
+                val blocked = s != null && s.isStreaming && s.pendingFrameCount() >= ENCODER_BACKPRESSURE_THRESHOLD
+                if (blocked) s?.recordBackpressureSkip()
+                blocked
             }
         }
         scaler.setTargetEncoderFps(currentFps)
@@ -1164,7 +1313,7 @@ class CastingForegroundService : Service() {
         scaler.setEncoderBottomBandBitmap(null)
 
         if (encoder == null) {
-            val enc = H264SurfaceEncoder(encW, encH, currentFps, currentBitRate) { nal, ts, isKeyFrame ->
+            val enc = H264SurfaceEncoder(encW, encH, currentFps, currentBitRate, onLog = ::emitLog) { nal, ts, isKeyFrame ->
                 server?.enqueueH264Frame(nal, ts, isKeyFrame)
             }
             enc.start()
@@ -1583,6 +1732,9 @@ class CastingForegroundService : Service() {
 
     override fun onDestroy() {
         isShuttingDown = true
+        isLatencyTestActive = false
+        latencyTestJob?.cancel()
+        latencyTestJob = null
         if (::locationProvider.isInitialized) locationProvider.stop()
         bleManager.stopScanning()
         DashboardNotificationListener.NotificationBridge.unregister()
@@ -1598,7 +1750,7 @@ class CastingForegroundService : Service() {
         private const val CHANNEL_ID = "ns125la_cast"
         private const val NOTIFICATION_ID = 1001
         private const val MAX_LOG_LINES = 500
-        private const val ENCODER_BACKPRESSURE_THRESHOLD = 3
+        private const val ENCODER_BACKPRESSURE_THRESHOLD = 2
         private const val NWG150_BOTTOM_INSET_RATIO = 0.16f
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
         private const val VIRTUAL_DISPLAY_KEEPALIVE_MS = 15_000L

@@ -40,6 +40,10 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_HAS_SEEN_GUIDE, false)
         set(value) = prefs.edit().putBoolean(KEY_HAS_SEEN_GUIDE, value).apply()
 
+    var navAppPackage: String
+        get() = prefs.getString(KEY_NAV_APP_PACKAGE, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_NAV_APP_PACKAGE, value.trim()).apply()
+
     companion object {
         private const val PREFS_NAME = "ns125la_carwith_prefs"
         private const val KEY_DASHBOARD_IP = "dashboard_ip"
@@ -50,6 +54,7 @@ class AppPrefs(context: Context) {
         private const val KEY_AUTO_PRE_CONNECT = "auto_pre_connect"
         private const val KEY_PREFER_WIFI_P2P = "prefer_wifi_p2p"
         private const val KEY_HAS_SEEN_GUIDE = "has_seen_guide"
+        private const val KEY_NAV_APP_PACKAGE = "nav_app_package"
 
         const val DEFAULT_DASHBOARD_IP = "192.168.13.1"
         const val DEFAULT_SSID = ""

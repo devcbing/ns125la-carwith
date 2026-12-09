@@ -80,18 +80,26 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     }
 
     /**
-     * Low-frequency keepalive redraw (~2fps) when the virtual display image is static
-     * (e.g. phone screen locked on a straight road), preventing the dashboard from timing out
-     * and reverting to its initial connection screen.
+     * Keepalive redraw when the virtual display image is static:
+     * - During active navigation casting (!standbyActive): redraws at ~18-20fps (every 50ms)
+     *   under backpressure protection so static scenes (e.g. stopped at a red traffic light where
+     *   Amap only updates the countdown at 1fps) continuously flush the hardware encoder and
+     *   dashboard VPU decoder's frame-based pipeline instead of stalling for 2-3 seconds.
+     * - During standby clock (standbyActive): low-frequency ~2fps (500ms) to save power.
      */
     private val encoderKeepAliveRunnable: Runnable = object : Runnable {
         override fun run() {
             if (released.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
             val nowNs = System.nanoTime()
             val idleNs = nowNs - lastEncoderDrawNs
+            val idleThresholdNs = if (standbyActive) {
+                STANDBY_KEEPALIVE_IDLE_THRESHOLD_NS
+            } else {
+                ACTIVE_KEEPALIVE_IDLE_THRESHOLD_NS
+            }
             val underBackpressure = encoderBackpressureCheck?.invoke() == true
             val canDraw = standbyActive || hasFrame
-            if (canDraw && !underBackpressure && idleNs >= KEEPALIVE_IDLE_THRESHOLD_NS) {
+            if (canDraw && !underBackpressure && idleNs >= idleThresholdNs) {
                 val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
                 if (drawToEncoderSurface(ptsNs)) {
                     lastEncoderDrawNs = nowNs
@@ -104,9 +112,13 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                 makePbufferCurrent()
             }
             if (!released.get() && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-                glHandler.postDelayed(this, KEEPALIVE_INTERVAL_MS)
+                glHandler.postDelayed(this, currentKeepAliveIntervalMs())
             }
         }
+    }
+
+    private fun currentKeepAliveIntervalMs(): Long {
+        return if (standbyActive) STANDBY_KEEPALIVE_INTERVAL_MS else ACTIVE_KEEPALIVE_INTERVAL_MS
     }
 
     @Volatile
@@ -275,6 +287,10 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                 } else {
                     standbyActive = false
                     mirrorStandbyToPreview = false
+                    if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+                        glHandler.removeCallbacks(encoderKeepAliveRunnable)
+                        glHandler.postDelayed(encoderKeepAliveRunnable, ACTIVE_KEEPALIVE_INTERVAL_MS)
+                    }
                 }
                 if (mirrorStandbyToPreview && previewEglSurface != EGL14.EGL_NO_SURFACE && standbyTexId != 0) {
                     if (!drawStandbyToSurface(previewEglSurface, presentationTimeNs = -1L)) {
@@ -392,7 +408,7 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                     makePbufferCurrent()
                 }
                 if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-                    glHandler.postDelayed(encoderKeepAliveRunnable, KEEPALIVE_INTERVAL_MS)
+                    glHandler.postDelayed(encoderKeepAliveRunnable, currentKeepAliveIntervalMs())
                 }
             }
         }
@@ -838,8 +854,10 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
     companion object {
         private const val TAG = "GlSurfaceScaler"
         private const val EGL_RECORDABLE_ANDROID = 0x3142
-        private const val KEEPALIVE_INTERVAL_MS = 500L
-        private const val KEEPALIVE_IDLE_THRESHOLD_NS = 450_000_000L
+        private const val ACTIVE_KEEPALIVE_INTERVAL_MS = 50L
+        private const val ACTIVE_KEEPALIVE_IDLE_THRESHOLD_NS = 55_000_000L
+        private const val STANDBY_KEEPALIVE_INTERVAL_MS = 500L
+        private const val STANDBY_KEEPALIVE_IDLE_THRESHOLD_NS = 450_000_000L
 
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;

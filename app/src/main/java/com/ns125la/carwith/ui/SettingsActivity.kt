@@ -276,17 +276,8 @@ class SettingsActivity : AppCompatActivity() {
             showAboutDialog()
         }
 
-        binding.btnNotifyAccess.setOnClickListener {
-            val opened = runCatching {
-                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                true
-            }.getOrDefault(false)
-            if (!opened) {
-                Toast.makeText(this, "无法直接打开系统通知使用权页面，请到系统设置中开启", Toast.LENGTH_LONG).show()
-            } else {
-                castService?.appendExternalLog("已跳转系统「通知使用权」设置页")
-            }
-        }
+        binding.btnNotifyAccess.setOnClickListener { openNotificationListenerSettings() }
+        binding.btnReopenNotifyAccess.setOnClickListener { openNotificationListenerSettings() }
 
         binding.swPushWechat.setOnCheckedChangeListener { _, isChecked ->
             prefs.pushWechatNotify = isChecked
@@ -368,10 +359,23 @@ class SettingsActivity : AppCompatActivity() {
         binding.btnPermBattery.visibility = if (granted) View.GONE else View.VISIBLE
     }
 
+    private fun openNotificationListenerSettings() {
+        val opened = runCatching {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            Toast.makeText(this, "无法直接打开系统通知使用权页面，请到系统设置中开启", Toast.LENGTH_LONG).show()
+        } else {
+            castService?.appendExternalLog("已跳转系统「通知使用权」设置页")
+        }
+    }
+
     private fun updateNotifyAccessUi() {
         val granted = DashboardNotificationListener.isNotificationAccessEnabled(this)
         binding.tvNotifyAccessState.visibility = if (granted) View.VISIBLE else View.GONE
         binding.btnNotifyAccess.visibility = if (granted) View.GONE else View.VISIBLE
+        binding.btnReopenNotifyAccess.visibility = if (granted) View.VISIBLE else View.GONE
         binding.swPushWechat.isEnabled = granted
         binding.swPushCall.isEnabled = granted
     }

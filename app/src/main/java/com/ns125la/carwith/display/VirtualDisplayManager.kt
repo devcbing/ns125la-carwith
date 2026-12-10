@@ -1164,6 +1164,33 @@ class VirtualDisplayManager(private val context: Context) {
     @Volatile
     private var lastLaunchedPackage: String? = null
 
+    private val fullscreenCompatPackages = mutableSetOf<String>()
+
+    /**
+     * Portrait-locked map apps get letterboxed in the center of the landscape
+     * virtual display. These compat overrides make that package follow the
+     * display orientation and fill the screen. The first apply restarts the
+     * process so an already-running map picks it up; later applies do not.
+     */
+    private fun ensureNavAppFillsDisplay(packageName: String) {
+        if (!isShizukuReady() || packageName.isBlank()) return
+        val firstApply = synchronized(fullscreenCompatPackages) {
+            fullscreenCompatPackages.add(packageName)
+        }
+        val changes = listOf("OVERRIDE_ANY_ORIENTATION_TO_USER", "FORCE_RESIZE_APP")
+        for (change in changes) {
+            val cmd = if (firstApply) {
+                arrayOf("am", "compat", "enable", change, packageName)
+            } else {
+                arrayOf("am", "compat", "enable", "--no-kill", change, packageName)
+            }
+            runShizukuCmd(cmd)
+        }
+        if (firstApply) {
+            onLog?.invoke("已允许 $packageName 在横屏虚拟屏铺满")
+        }
+    }
+
     /**
      * Launches a navigation app (e.g. Amap / Baidu / Tencent) onto the VirtualDisplay.
      */
@@ -1174,6 +1201,7 @@ class VirtualDisplayManager(private val context: Context) {
         val targetDisplayId = displayId
         if (targetDisplayId <= 0) return false
         lastLaunchedPackage = packageName
+        ensureNavAppFillsDisplay(packageName)
 
         val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
             ?: if (!fallbackActivity.isNullOrBlank()) {

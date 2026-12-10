@@ -26,9 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Pure-GPU SurfaceTexture -> EGLSurface fan-out & supersampling scaler.
  *
  * Allows VirtualDisplay to stay at native phone-grade high DPI (e.g. 400dpi, 960x1840 portrait /
- * 1600x960 landscape) while:
+ * 2000x1200 landscape) while:
  * 1) Rendering directly onto MainActivity's preview SurfaceView with zero H.264 compression loss.
- * 2) Hardware-downsampling (2x SSAA bilinear) to 800x480 for MediaCodec H.264 dashboard casting.
+ * 2) Hardware-downsampling (bilinear) to the dashboard size, such as 800x480, for MediaCodec H.264.
  */
 class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
 

@@ -832,12 +832,17 @@ class CastingForegroundService : Service() {
         if (portrait) {
             return customPortraitWidth to customPortraitHeight
         }
-        // Render landscape at 2x dashboard safe area (e.g. 1600x960 for NS125LA, 2048x1008 for NWG150)
-        // so DPI stays identical across portrait/landscape and Amap lays out above bottom overlays.
+        // Keep 400dpi, but size the buffer so each dashboard pixel is one dp.
+        // 800x480 becomes 2000x1200, which is the original 800x480dp wide layout.
         val encW = maxOf(baseW, baseH)
         val encH = minOf(baseW, baseH)
         val safeH = (encH - resolveDashboardBottomInsetPx(encH)).coerceAtLeast(240)
-        return (encW * LANDSCAPE_RENDER_SCALE) to (safeH * LANDSCAPE_RENDER_SCALE)
+        return scaleDashboardPxToVirtual(encW) to scaleDashboardPxToVirtual(safeH)
+    }
+
+    private fun scaleDashboardPxToVirtual(px: Int): Int {
+        val scaled = (px.toLong() * UNIFIED_DPI + 80L) / 160L
+        return (scaled.toInt() and 1.inv()).coerceAtLeast(2)
     }
 
     private fun reconfigureEncoderAndDisplay(
@@ -1758,7 +1763,6 @@ class CastingForegroundService : Service() {
 
         private const val PORTRAIT_WIDTH = 960
         private const val PORTRAIT_HEIGHT = 1840
-        private const val LANDSCAPE_RENDER_SCALE = 2
         // Must stay identical across portrait/landscape so VirtualDisplay.resize()
         // never triggers CONFIG_DENSITY (which recreates Amap's Activity and aborts navigation).
         private const val UNIFIED_DPI = 400

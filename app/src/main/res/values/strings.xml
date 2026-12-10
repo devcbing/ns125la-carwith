@@ -58,6 +58,16 @@
     <string name="action_battery_opt">忽略电池优化（后台保活）</string>
     <string name="action_battery_opt_done">后台保活：已忽略电池优化</string>
     <string name="action_request_perms">重新申请系统权限</string>
+    <string name="debug_test_dashboard_title">测试车型（测试使用）</string>
+    <string name="debug_test_dashboard_note">仅供测试。选中后按该分辨率生成横屏画面；已连接实车时，发出的视频也会改成这个尺寸。</string>
+    <string name="debug_test_dashboard_follow">跟随仪表（实车上报的分辨率）</string>
+    <string name="debug_test_dashboard_ns125la">NS125LA 小拉 · 800×480</string>
+    <string name="debug_test_dashboard_ns150la">NS150LA 大拉 · 448×384</string>
+    <string name="debug_test_dashboard_nwg150">NWG150 · 1024×600（含底部避让）</string>
+    <string name="debug_render_scale_title">分辨率倍数（测试使用）</string>
+    <string name="debug_render_scale_note">只放大手机里的横屏虚拟屏，发给仪表的视频尺寸不变。默认 2 倍。</string>
+    <string name="debug_render_scale_2x">2 倍（默认，800×480 → 1600×960）</string>
+    <string name="debug_render_scale_25x">2.5 倍（800×480 → 2000×1200）</string>
     <string name="action_reset_display">重置虚拟屏</string>
     <string name="action_screen_off_diag">息屏投屏诊断（一键测试）</string>
     <string name="action_latency_test">延迟测试（毫秒时钟投屏）</string>

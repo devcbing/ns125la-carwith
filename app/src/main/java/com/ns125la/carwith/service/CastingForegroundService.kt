@@ -19,6 +19,7 @@ import androidx.core.app.NotificationCompat
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.config.NavApp
+import com.ns125la.carwith.config.TestDashboard
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.encoder.BannerBitmapRenderer
 import com.ns125la.carwith.encoder.BottomBandBitmapRenderer
@@ -162,7 +163,10 @@ class CastingForegroundService : Service() {
     var mirrorMode: MirrorMode = MirrorMode.STANDBY
         private set
 
-    // Base landscape size negotiated with dashboard (defaults to 800x480)
+    // Base landscape size used for the virtual display and encoder.
+    // negotiated* keeps the dashboard's reported size so a test model can be cleared.
+    private var negotiatedLandscapeWidth: Int = 800
+    private var negotiatedLandscapeHeight: Int = 480
     private var baseLandscapeWidth: Int = 800
     private var baseLandscapeHeight: Int = 480
     private var currentFps: Int = 30
@@ -222,8 +226,15 @@ class CastingForegroundService : Service() {
                 iconPngBytes = payload.iconPngBytes
             )
         }
+        restoreTestDashboardSize()
         emitLog("--- 服务启动 (日志目录: ${getLogDirectoryPath()}) ---")
         emitLog("系统: ${VirtualDisplayManager.describeDevice()}")
+        activeTestDashboard()?.let {
+            emitLog("测试车型 ${it.label} · ${it.resolutionText}（测试使用）")
+        }
+        if (appPrefs.renderScaleTenths == AppPrefs.RENDER_SCALE_2_5X) {
+            emitLog("横屏分辨率倍数 2.5x（测试使用）")
+        }
         ensureLinkWatch()
     }
 
@@ -638,10 +649,19 @@ class CastingForegroundService : Service() {
             scope = serviceScope,
             onNegotiatedSize = { width, height, fps, bitRate ->
                 serviceScope.launch {
-                    baseLandscapeWidth = maxOf(width, height)
-                    baseLandscapeHeight = minOf(width, height)
+                    negotiatedLandscapeWidth = maxOf(width, height)
+                    negotiatedLandscapeHeight = minOf(width, height)
                     currentFps = fps
                     currentBitRate = bitRate
+                    val test = activeTestDashboard()
+                    if (test != null) {
+                        emitLog(
+                            "仪表上报 ${width}x${height}，测试车型 ${test.label} · ${test.resolutionText} 保持不变（测试使用）"
+                        )
+                        return@launch
+                    }
+                    baseLandscapeWidth = negotiatedLandscapeWidth
+                    baseLandscapeHeight = negotiatedLandscapeHeight
                     val (w, h) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, isPortraitMode)
                     reconfigureEncoderAndDisplay(w, h, fps, bitRate, keepDisplay = true)
                 }
@@ -818,10 +838,62 @@ class CastingForegroundService : Service() {
         emitLog("已强制重建虚拟屏 (${targetW}x${targetH})")
     }
 
+    private fun activeTestDashboard(): TestDashboard? = TestDashboard.fromId(appPrefs.testDashboardId)
+
+    private fun restoreTestDashboardSize() {
+        val test = activeTestDashboard() ?: return
+        baseLandscapeWidth = test.width
+        baseLandscapeHeight = test.height
+    }
+
+    /**
+     * Debug-only vehicle size. Empty id follows the dashboard report.
+     * A selected model replaces both the virtual display and the encoded video.
+     */
+    fun setTestDashboard(id: String) {
+        val test = TestDashboard.fromId(id)
+        appPrefs.testDashboardId = test?.id.orEmpty()
+        if (test == null) {
+            baseLandscapeWidth = negotiatedLandscapeWidth
+            baseLandscapeHeight = negotiatedLandscapeHeight
+            emitLog("已关闭测试车型，使用 ${baseLandscapeWidth}x${baseLandscapeHeight}")
+        } else {
+            baseLandscapeWidth = test.width
+            baseLandscapeHeight = test.height
+            emitLog("已切换测试车型 ${test.label} · ${test.resolutionText}（测试使用）")
+        }
+        reconfigureForCurrentSize()
+    }
+
+    fun setRenderScaleTenths(tenths: Int) {
+        val normalized = if (tenths >= AppPrefs.RENDER_SCALE_2_5X) {
+            AppPrefs.RENDER_SCALE_2_5X
+        } else {
+            AppPrefs.RENDER_SCALE_2X
+        }
+        appPrefs.renderScaleTenths = normalized
+        val label = if (normalized == AppPrefs.RENDER_SCALE_2_5X) "2.5x" else "2x"
+        emitLog("已切换横屏分辨率倍数 $label（测试使用）")
+        reconfigureForCurrentSize()
+    }
+
+    private fun reconfigureForCurrentSize() {
+        val displayReady = displayManager.displayId > 0
+        if (displayReady || encoder != null) {
+            val (w, h) = computeTargetSize(baseLandscapeWidth, baseLandscapeHeight, isPortraitMode)
+            reconfigureEncoderAndDisplay(w, h, currentFps, currentBitRate, keepDisplay = displayReady)
+        }
+    }
+
     private fun resolveDashboardBottomInsetPx(encHeight: Int): Int {
-        val isNwg150 = dashboardHuName.contains("NWG150", ignoreCase = true) ||
-            dashboardChannel == "49905" ||
-            appPrefs.ssid.contains("NWG150", ignoreCase = true)
+        val test = activeTestDashboard()
+        val isNwg150 = if (test != null) {
+            test.bottomInset
+        } else {
+            dashboardHuName.contains("NWG150", ignoreCase = true) ||
+                dashboardChannel == "49905" ||
+                appPrefs.ssid.contains("NWG150", ignoreCase = true)
+        }
         if (!isNwg150) return 0
         // NWG150 overlays a bottom-center speedometer pill (~16% of 600px = 96px) over the cast view.
         return ((encHeight * NWG150_BOTTOM_INSET_RATIO).toInt() and 1.inv())
@@ -832,8 +904,8 @@ class CastingForegroundService : Service() {
         if (portrait) {
             return customPortraitWidth to customPortraitHeight
         }
-        // Keep 400dpi, but size the buffer so each dashboard pixel is one dp.
-        // 800x480 becomes 2000x1200, which is the original 800x480dp wide layout.
+        // Density stays 400. 2x keeps the previous buffer (800x480 -> 1600x960).
+        // 2.5x makes each dashboard pixel one dp (800x480 -> 2000x1200).
         val encW = maxOf(baseW, baseH)
         val encH = minOf(baseW, baseH)
         val safeH = (encH - resolveDashboardBottomInsetPx(encH)).coerceAtLeast(240)
@@ -841,7 +913,11 @@ class CastingForegroundService : Service() {
     }
 
     private fun scaleDashboardPxToVirtual(px: Int): Int {
-        val scaled = (px.toLong() * UNIFIED_DPI + 80L) / 160L
+        val scaled = if (appPrefs.renderScaleTenths == AppPrefs.RENDER_SCALE_2_5X) {
+            (px.toLong() * UNIFIED_DPI + 80L) / 160L
+        } else {
+            px.toLong() * 2L
+        }
         return (scaled.toInt() and 1.inv()).coerceAtLeast(2)
     }
 
@@ -1120,6 +1196,7 @@ class CastingForegroundService : Service() {
     }
 
     private fun resolveVehicleBadgeLabel(): String {
+        activeTestDashboard()?.let { return it.badge }
         val raw = (dashboardHuName.ifBlank { appPrefs.ssid }).uppercase()
         return when {
             raw.contains("NWG150") -> "NWG150"

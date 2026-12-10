@@ -44,6 +44,21 @@ class AppPrefs(context: Context) {
         get() = prefs.getString(KEY_NAV_APP_PACKAGE, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_NAV_APP_PACKAGE, value.trim()).apply()
 
+    /** Empty means follow the dashboard's reported size. Otherwise a [TestDashboard.id]. */
+    var testDashboardId: String
+        get() = prefs.getString(KEY_TEST_DASHBOARD, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_TEST_DASHBOARD, value.trim()).apply()
+
+    /** Landscape virtual-display scale in tenths. 20 is 2x, 25 is 2.5x. */
+    var renderScaleTenths: Int
+        get() = prefs.getInt(KEY_RENDER_SCALE_TENTHS, RENDER_SCALE_2X).let { stored ->
+            if (stored >= RENDER_SCALE_2_5X) RENDER_SCALE_2_5X else RENDER_SCALE_2X
+        }
+        set(value) = prefs.edit().putInt(
+            KEY_RENDER_SCALE_TENTHS,
+            if (value >= RENDER_SCALE_2_5X) RENDER_SCALE_2_5X else RENDER_SCALE_2X
+        ).apply()
+
     companion object {
         private const val PREFS_NAME = "ns125la_carwith_prefs"
         private const val KEY_DASHBOARD_IP = "dashboard_ip"
@@ -55,6 +70,11 @@ class AppPrefs(context: Context) {
         private const val KEY_PREFER_WIFI_P2P = "prefer_wifi_p2p"
         private const val KEY_HAS_SEEN_GUIDE = "has_seen_guide"
         private const val KEY_NAV_APP_PACKAGE = "nav_app_package"
+        private const val KEY_TEST_DASHBOARD = "test_dashboard_id"
+        private const val KEY_RENDER_SCALE_TENTHS = "render_scale_tenths"
+
+        const val RENDER_SCALE_2X = 20
+        const val RENDER_SCALE_2_5X = 25
 
         const val DEFAULT_DASHBOARD_IP = "192.168.13.1"
         const val DEFAULT_SSID = ""

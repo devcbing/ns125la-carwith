@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Pure-GPU SurfaceTexture -> EGLSurface fan-out & supersampling scaler.
  *
- * Allows VirtualDisplay to stay at native phone-grade high DPI (e.g. 400dpi, 960x1840 portrait /
+ * Allows VirtualDisplay to stay at 400dpi (e.g. 960x1840 portrait / 1600x960 or
  * 2000x1200 landscape) while:
  * 1) Rendering directly onto MainActivity's preview SurfaceView with zero H.264 compression loss.
  * 2) Hardware-downsampling (bilinear) to the dashboard size, such as 800x480, for MediaCodec H.264.

@@ -32,6 +32,7 @@ import androidx.lifecycle.lifecycleScope
 import com.ns125la.carwith.R
 import com.ns125la.carwith.config.AppPrefs
 import com.ns125la.carwith.config.NavApp
+import com.ns125la.carwith.config.TestDashboard
 import com.ns125la.carwith.databinding.ActivitySettingsBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.encoder.LatencyClockBitmapRenderer
@@ -149,6 +150,83 @@ class SettingsActivity : AppCompatActivity() {
         binding.swPushWechat.isChecked = prefs.pushWechatNotify
         binding.swPushCall.isChecked = prefs.pushCallNotify
         updateNavAppUi()
+        refreshTestDashboardUi()
+        refreshRenderScaleUi()
+    }
+
+    private fun refreshTestDashboardUi() {
+        val chosen = TestDashboard.fromId(prefs.testDashboardId)
+        binding.tvTestDashboardValue.text = if (chosen == null) {
+            "跟随仪表"
+        } else {
+            "${chosen.badge} · ${chosen.resolutionText}"
+        }
+    }
+
+    private fun showTestDashboardPickerDialog() {
+        val options = listOf<TestDashboard?>(null) + TestDashboard.entries
+        val labels = arrayOf(
+            getString(R.string.debug_test_dashboard_follow),
+            getString(R.string.debug_test_dashboard_ns125la),
+            getString(R.string.debug_test_dashboard_ns150la),
+            getString(R.string.debug_test_dashboard_nwg150)
+        )
+        val current = TestDashboard.fromId(prefs.testDashboardId)
+        val checkedIdx = options.indexOf(current).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.debug_test_dashboard_title)
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val chosen = options[which]
+                val id = chosen?.id.orEmpty()
+                if (castService != null) {
+                    castService?.setTestDashboard(id)
+                } else {
+                    prefs.testDashboardId = id
+                }
+                refreshTestDashboardUi()
+                val message = if (chosen == null) {
+                    "已恢复跟随仪表上报的分辨率"
+                } else {
+                    "测试使用：${chosen.label} · ${chosen.resolutionText}"
+                }
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun refreshRenderScaleUi() {
+        binding.tvRenderScaleValue.text = if (prefs.renderScaleTenths == AppPrefs.RENDER_SCALE_2_5X) {
+            "2.5 倍"
+        } else {
+            "2 倍"
+        }
+    }
+
+    private fun showRenderScalePickerDialog() {
+        val tenthsOptions = intArrayOf(AppPrefs.RENDER_SCALE_2X, AppPrefs.RENDER_SCALE_2_5X)
+        val labels = arrayOf(
+            getString(R.string.debug_render_scale_2x),
+            getString(R.string.debug_render_scale_25x)
+        )
+        val checkedIdx = if (prefs.renderScaleTenths == AppPrefs.RENDER_SCALE_2_5X) 1 else 0
+        AlertDialog.Builder(this)
+            .setTitle(R.string.debug_render_scale_title)
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val tenths = tenthsOptions[which]
+                if (castService != null) {
+                    castService?.setRenderScaleTenths(tenths)
+                } else {
+                    prefs.renderScaleTenths = tenths
+                }
+                refreshRenderScaleUi()
+                val label = if (tenths == AppPrefs.RENDER_SCALE_2_5X) "2.5 倍" else "2 倍"
+                Toast.makeText(this, "测试使用：横屏分辨率 $label", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun updateNavAppUi() {
@@ -240,6 +318,20 @@ class SettingsActivity : AppCompatActivity() {
             requestIgnoreBatteryOptimizations()
         }
 
+        binding.btnReopenShizuku.setOnClickListener { openShizukuApp() }
+        binding.btnReopenWifi.setOnClickListener { openAppPermissionSettings() }
+        binding.btnReopenBle.setOnClickListener { openAppPermissionSettings() }
+        binding.btnReopenCamera.setOnClickListener { openAppPermissionSettings() }
+        binding.btnReopenBattery.setOnClickListener { openBatterySettings() }
+
+        binding.rowTestDashboard.setOnClickListener {
+            showTestDashboardPickerDialog()
+        }
+
+        binding.rowRenderScale.setOnClickListener {
+            showRenderScalePickerDialog()
+        }
+
         binding.btnResetDisplay.setOnClickListener {
             castService?.resetVirtualDisplay()
             castService?.launchAmapOnVirtualDisplay()
@@ -325,6 +417,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun updateShizukuUi() {
         val granted = displayHelper.isShizukuReady()
         binding.tvPermShizukuState.visibility = if (granted) View.VISIBLE else View.GONE
+        binding.btnReopenShizuku.visibility = if (granted) View.VISIBLE else View.GONE
         binding.btnPermShizuku.visibility = if (granted) View.GONE else View.VISIBLE
     }
 
@@ -333,6 +426,7 @@ class SettingsActivity : AppCompatActivity() {
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                 hasPerm(Manifest.permission.NEARBY_WIFI_DEVICES))
         binding.tvPermWifiState.visibility = if (wifiGranted) View.VISIBLE else View.GONE
+        binding.btnReopenWifi.visibility = if (wifiGranted) View.VISIBLE else View.GONE
         binding.btnPermWifi.visibility = if (wifiGranted) View.GONE else View.VISIBLE
 
         val bleGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -341,10 +435,12 @@ class SettingsActivity : AppCompatActivity() {
             hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)
         }
         binding.tvPermBleState.visibility = if (bleGranted) View.VISIBLE else View.GONE
+        binding.btnReopenBle.visibility = if (bleGranted) View.VISIBLE else View.GONE
         binding.btnPermBle.visibility = if (bleGranted) View.GONE else View.VISIBLE
 
         val cameraGranted = hasPerm(Manifest.permission.CAMERA)
         binding.tvPermCameraState.visibility = if (cameraGranted) View.VISIBLE else View.GONE
+        binding.btnReopenCamera.visibility = if (cameraGranted) View.VISIBLE else View.GONE
         binding.btnPermCamera.visibility = if (cameraGranted) View.GONE else View.VISIBLE
     }
 
@@ -356,7 +452,39 @@ class SettingsActivity : AppCompatActivity() {
     private fun updateBatteryOptUi() {
         val granted = isIgnoringBatteryOptimizations()
         binding.tvPermBatteryState.visibility = if (granted) View.VISIBLE else View.GONE
+        binding.btnReopenBattery.visibility = if (granted) View.VISIBLE else View.GONE
         binding.btnPermBattery.visibility = if (granted) View.GONE else View.VISIBLE
+    }
+
+    private fun openAppPermissionSettings() {
+        val opened = runCatching {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            )
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            Toast.makeText(this, "无法打开应用设置", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openShizukuApp() {
+        val launch = packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+        val opened = launch != null && runCatching {
+            startActivity(launch)
+            true
+        }.getOrDefault(false)
+        if (!opened) openAppPermissionSettings()
+    }
+
+    private fun openBatterySettings() {
+        val opened = runCatching {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!opened) openAppPermissionSettings()
     }
 
     private fun openNotificationListenerSettings() {
